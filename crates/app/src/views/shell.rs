@@ -1216,7 +1216,9 @@ impl Render for AppShell {
             || self.switcher.is_some()
             || self.profile_card.is_some()
             || self.calendar_event_peek.is_some()
-            || self.splash.is_up();
+            || self.splash.is_up()
+            // The embedded Outlook would sit over the approval toast and its buttons.
+            || !crate::agent_api::approvals::pending_approvals(cx).is_empty();
         crate::mail_embed::set_covered(open_dialogs > 0 || overlay_open, cx);
         if let Some(dialog) = self
             .state
