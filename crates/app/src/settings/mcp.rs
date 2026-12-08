@@ -24,6 +24,7 @@ use crate::views::widgets::icon;
 
 const COPIED_SHOWN: Duration = Duration::from_millis(1500);
 const PORT_WIDTH: f32 = 72.;
+const ORIGINS_WIDTH: f32 = 260.;
 const FIELD_HEIGHT: f32 = 28.;
 const FIELD_LABEL_WIDTH: f32 = 60.;
 const SMALL_BUTTON_HEIGHT: f32 = 28.;
@@ -200,6 +201,8 @@ pub struct McpView {
     picker: Option<Scope>,
     port_input: Entity<InputState>,
     port_invalid: bool,
+    origins_input: Entity<InputState>,
+    origins_error: Option<String>,
     search_input: Entity<InputState>,
     copied: Option<Copied>,
     install_states: Option<Vec<InstallState>>,
@@ -216,9 +219,16 @@ impl McpView {
         port_input.update(cx, |input, cx| {
             input.set_value(port.to_string(), window, cx)
         });
+        let origins = agent_api::policy(cx).allowed_origins.join(", ");
+        let origins_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:8480, https://app.example.com")
+        });
+        origins_input.update(cx, |input, cx| input.set_value(origins, window, cx));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mut subscriptions = vec![
             cx.subscribe_in(&port_input, window, Self::on_port_event),
+            cx.subscribe_in(&origins_input, window, Self::on_origins_event),
             cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -233,6 +243,8 @@ impl McpView {
             picker: None,
             port_input,
             port_invalid: false,
+            origins_input,
+            origins_error: None,
             search_input,
             copied: None,
             install_states: None,
@@ -272,6 +284,31 @@ impl McpView {
             self.refresh_installs(cx);
         }
         self.refresh_wsl(cx);
+        cx.notify();
+    }
+
+    /// Saved on Enter or when the field loses focus; the server reads the list at each request.
+    fn on_origins_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+            return;
+        }
+        match mcp::parse_origins(&input.read(cx).value()) {
+            Ok(origins) => {
+                self.origins_error = None;
+                if origins != agent_api::policy(cx).allowed_origins {
+                    let shown = origins.join(", ");
+                    agent_api::update_policy(cx, |policy| policy.allowed_origins = origins);
+                    input.update(cx, |input, cx| input.set_value(shown, window, cx));
+                }
+            }
+            Err(error) => self.origins_error = Some(format!("{error}. Nothing was saved.")),
+        }
         cx.notify();
     }
 
@@ -597,6 +634,24 @@ impl McpView {
                         .text_size(px(12.))
                         .text_color(theme::red_soft())
                         .child("Enter a port from 1 to 65535. Nothing was saved."),
+                )
+            })
+            .child(control_row(
+                "Allowed web origins",
+                "Browser pages that may call the server (CORS), separated by commas. They still need the token",
+                div()
+                    .w(px(ORIGINS_WIDTH))
+                    .flex_none()
+                    .child(Input::new(&self.origins_input)),
+            ))
+            .when_some(self.origins_error.clone(), |tab, error| {
+                tab.child(
+                    div()
+                        .px(px(ROW_INSET))
+                        .pb(px(4.))
+                        .text_size(px(12.))
+                        .text_color(theme::red_soft())
+                        .child(error),
                 )
             })
             .when(running && self.wsl_unreachable, |tab| {

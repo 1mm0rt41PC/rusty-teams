@@ -3,6 +3,7 @@ use std::collections::BTreeSet;
 use rand::RngCore;
 use store::Store;
 
+use crate::auth::normalize_origin;
 use crate::policy::{Access, AgentPolicy, DEFAULT_PORT};
 
 const SETTINGS_KEY: &str = "mcp.settings";
@@ -87,6 +88,7 @@ fn serialize(policy: &AgentPolicy) -> String {
         ("transcripts", policy.transcripts.to_string()),
         ("meetings", policy.meetings.to_string()),
         ("mail", policy.mail.to_string()),
+        ("origins", policy.allowed_origins.join(",")),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}"))
@@ -112,6 +114,12 @@ fn parse(text: &str) -> AgentPolicy {
             "transcripts" => policy.transcripts = flag,
             "meetings" => policy.meetings = flag,
             "mail" => policy.mail = flag,
+            "origins" => {
+                policy.allowed_origins = value
+                    .split(',')
+                    .filter_map(|origin| normalize_origin(origin).ok())
+                    .collect()
+            }
             _ => {}
         }
     }
@@ -140,6 +148,10 @@ mod tests {
             transcripts: true,
             meetings: true,
             mail: true,
+            allowed_origins: vec![
+                "http://127.0.0.1:8480".to_owned(),
+                "https://app.example.com".to_owned(),
+            ],
         };
         assert_eq!(parse(&serialize(&policy)), policy);
     }

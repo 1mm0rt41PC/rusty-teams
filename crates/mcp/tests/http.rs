@@ -1934,3 +1934,79 @@ async fn email_tools_need_the_switch_and_the_users_yes() {
         Some("Plan\nPlan\n")
     );
 }
+
+#[tokio::test]
+async fn a_configured_web_page_passes_cors_and_others_are_refused() {
+    const PAGE: &str = "http://127.0.0.1:8480";
+    let harness = Harness::start(false).await;
+    let client = reqwest::Client::new();
+    let preflight = |origin: &'static str| {
+        client
+            .request(reqwest::Method::OPTIONS, harness.url())
+            .header("Origin", origin)
+            .header("Access-Control-Request-Method", "POST")
+            .header(
+                "Access-Control-Request-Headers",
+                "authorization, content-type",
+            )
+            .send()
+    };
+    assert_eq!(preflight(PAGE).await.unwrap().status(), 403);
+
+    harness.hub.set_policy(AgentPolicy {
+        allowed_origins: vec![PAGE.to_owned()],
+        ..harness.hub.policy()
+    });
+    let allowed = preflight(PAGE).await.unwrap();
+    assert_eq!(allowed.status(), 204);
+    let header = |response: &reqwest::Response, name: &str| {
+        response
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .map(str::to_owned)
+    };
+    assert_eq!(
+        header(&allowed, "access-control-allow-origin").as_deref(),
+        Some(PAGE)
+    );
+    assert_eq!(
+        header(&allowed, "access-control-allow-headers").as_deref(),
+        Some("authorization, content-type")
+    );
+    assert_eq!(
+        preflight("http://127.0.0.1:8481").await.unwrap().status(),
+        403
+    );
+
+    let initialize = r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"page","version":"1"}}}"#;
+    let post = |token: Option<&str>| {
+        let request = client
+            .post(harness.url())
+            .header("Origin", PAGE)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .body(initialize);
+        match token {
+            Some(token) => request.bearer_auth(token),
+            None => request,
+        }
+        .send()
+    };
+    let answered = post(Some(TOKEN)).await.unwrap();
+    assert_eq!(answered.status(), 200);
+    assert_eq!(
+        header(&answered, "access-control-allow-origin").as_deref(),
+        Some(PAGE)
+    );
+    assert!(
+        header(&answered, "access-control-expose-headers")
+            .is_some_and(|exposed| exposed.contains("mcp-session-id"))
+    );
+    let refused = post(None).await.unwrap();
+    assert_eq!(refused.status(), 401);
+    assert_eq!(
+        header(&refused, "access-control-allow-origin").as_deref(),
+        Some(PAGE)
+    );
+}
