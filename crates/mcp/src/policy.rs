@@ -39,6 +39,9 @@ pub struct AgentPolicy {
     pub transcripts: bool,
     pub meetings: bool,
     pub mail: bool,
+    /// Web origins (`scheme://host[:port]`) a browser page may call the server from (CORS).
+    /// The server's own loopback origins are always allowed; every call still needs the token.
+    pub allowed_origins: Vec<String>,
 }
 
 impl Default for AgentPolicy {
@@ -54,6 +57,7 @@ impl Default for AgentPolicy {
             transcripts: false,
             meetings: false,
             mail: false,
+            allowed_origins: Vec::new(),
         }
     }
 }

@@ -51,14 +51,18 @@ pub async fn start(
     let addr = listener
         .local_addr()
         .map_err(|source| ServerError::Bind { port, source })?;
+    let origins_hub = hub.clone();
     let auth = AuthState {
         port: addr.port(),
         token,
+        extra_origins: Arc::new(move || origins_hub.policy().allowed_origins),
     };
     let shutdown = CancellationToken::new();
+    // `require_auth` checks the Origin against the loopback origins and the configured list,
+    // read at each request; rmcp's own fixed list would refuse a page added later.
     let mut config = StreamableHttpServerConfig::default()
         .with_allowed_hosts(auth.allowed_hosts())
-        .with_allowed_origins(auth.allowed_origins());
+        .disable_allowed_origins();
     config.cancellation_token = shutdown.child_token();
     config.max_request_body_bytes = MAX_BODY_BYTES;
     let service: StreamableHttpService<TeamsTools, LocalSessionManager> =

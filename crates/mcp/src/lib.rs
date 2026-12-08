@@ -12,6 +12,7 @@ mod tools;
 mod workspace_tools;
 
 pub use approvals::{ApprovalChoice, ApprovalRequest, Capability, Grant, REQUEST_LIFETIME_MINUTES};
+pub use auth::{normalize_origin, parse_origins};
 pub use hub::{
     AgentHub, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk, MeetingOutcome,
     MeetingProposal, NewProposal, NewReactionProposal, Outcome, Proposal, ProposalImage,
