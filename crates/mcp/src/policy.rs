@@ -38,6 +38,7 @@ pub struct AgentPolicy {
     pub calendar: bool,
     pub transcripts: bool,
     pub meetings: bool,
+    pub mail: bool,
 }
 
 impl Default for AgentPolicy {
@@ -52,6 +53,7 @@ impl Default for AgentPolicy {
             calendar: false,
             transcripts: false,
             meetings: false,
+            mail: false,
         }
     }
 }
@@ -74,6 +76,14 @@ impl AgentPolicy {
 
     pub fn can_organize_meetings(&self) -> bool {
         self.enabled && self.meetings
+    }
+
+    pub fn can_use_mail(&self) -> bool {
+        self.enabled && self.mail
+    }
+
+    pub fn can_use_calendar(&self) -> bool {
+        self.enabled && self.calendar
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {
@@ -209,6 +219,7 @@ mod tests {
                 && policy.review
                 && !policy.calendar
                 && !policy.transcripts
+                && !policy.mail
         );
         assert_eq!(policy.chats, Access::None);
         assert_eq!(policy.channels, Access::None);

@@ -1,3 +1,4 @@
+mod approvals;
 mod auth;
 mod hub;
 pub mod install;
@@ -8,7 +9,9 @@ mod server;
 mod settings;
 mod source;
 mod tools;
+mod workspace_tools;
 
+pub use approvals::{ApprovalChoice, ApprovalRequest, Capability, Grant, REQUEST_LIFETIME_MINUTES};
 pub use hub::{
     AgentHub, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk, MeetingOutcome,
     MeetingProposal, NewProposal, NewReactionProposal, Outcome, Proposal, ProposalImage,
@@ -21,8 +24,10 @@ pub use settings::{
     load as load_policy, load_or_create_token, regenerate_token, save as save_policy,
 };
 pub use source::{
-    BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo, ImageInfo, ImageKind,
-    LinkInfo, Meeting, MeetingDraft, MentionInfo, MessageExtras, PersonAvailability, QuoteInfo,
+    BusySlot, CalendarEntry, CalendarEventChanges, CreatedMeeting, EncodedImage, EventPerson,
+    EventResponse, FileInfo, ForwardedInfo, ImageInfo, ImageKind, LinkInfo, MailAttachmentInfo,
+    MailContent, MailDraft, MailFilter, MailFolderInfo, MailItem, MailPerson, Meeting,
+    MeetingDraft, MentionInfo, MessageExtras, NewCalendarEvent, PersonAvailability, QuoteInfo,
     ReactionInfo, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
 };
 

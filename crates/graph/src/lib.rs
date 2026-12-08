@@ -2,11 +2,13 @@ mod client;
 mod cloud_files;
 mod content;
 mod error;
+mod events;
 mod files;
 mod library;
 mod mailbox;
 mod models;
 mod outgoing;
+mod outlook_mail;
 mod page;
 mod people;
 mod profile;
@@ -18,6 +20,7 @@ mod writes;
 pub use client::{BATCH_SIZE, CHAT_PAGE_SIZE, Graph, MESSAGE_PAGE_SIZE};
 pub use cloud_files::{CloudFile, QuickSite};
 pub use error::{Error, Result};
+pub use events::{CalendarEvent, EventAttendee, EventChanges, EventDraft, EventReply};
 pub use files::{
     DOWNLOAD_CHUNK_BYTES, DriveFolder, Recipient, SharedFile, UPLOAD_CHUNK_BYTES,
     UploadDestination, UploadedFile, chunk_range_at, chunk_ranges, download_ranges, etag_guid,
@@ -32,6 +35,9 @@ pub use models::{
 pub use outgoing::{
     FileReference, HostedImage, KeptAttachment, MentionTarget, MessageExtras, OutgoingMention,
     hosted_image_order,
+};
+pub use outlook_mail::{
+    MailAddress, MailAttachment, MailDetail, MailFolder, MailListQuery, MailSummary, NewMail,
 };
 pub use page::Page;
 pub use profile::{OrgPerson, ProfileDetails, UserProfile};

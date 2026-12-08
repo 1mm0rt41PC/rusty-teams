@@ -877,7 +877,7 @@ impl McpView {
             Hsla,
             bool,
             fn(&mut AgentPolicy),
-        ); 5] = [
+        ); 6] = [
             (
                 "mcp-write",
                 "Write messages and reactions",
@@ -927,6 +927,14 @@ impl McpView {
                 |policy| policy.meetings = !policy.meetings,
             ),
             (
+                "mcp-mail",
+                "Email",
+                "Read, send, reply and move Outlook email. You approve each use",
+                theme::amber(),
+                policy.mail,
+                |policy| policy.mail = !policy.mail,
+            ),
+            (
                 "mcp-transcripts",
                 "Meeting transcripts",
                 "Spoken text goes to the agent's provider",
@@ -943,6 +951,7 @@ impl McpView {
                 toggle_row(id, title, detail, color, on)
                     .on_click(cx.listener(move |_, _, _, cx| agent_api::update_policy(cx, flip)))
             }))
+            .child(self.approvals_block(cx))
             .child(note_box(
                 if policy.review {
                     "Agents only see what is allowed here. They never send - you do."
@@ -951,6 +960,45 @@ impl McpView {
                 },
                 4.,
             ))
+    }
+
+    /// What the user allowed for a while or for good when an agent asked for email or calendar.
+    fn approvals_block(&self, cx: &mut Context<Self>) -> Div {
+        let grants = agent_api::approvals::approval_grants(cx);
+        let mut block = v_flex()
+            .w_full()
+            .child(caption("Email and calendar permissions"));
+        if grants.is_empty() {
+            return block.child(note_box(
+                "Agents ask in a notification each time: once, 10 minutes, 1 hour or always.",
+                0.,
+            ));
+        }
+        for (capability, grant) in grants {
+            let until = match grant {
+                mcp::Grant::Always => "Always".to_owned(),
+                mcp::Grant::Until(until) => format!(
+                    "Until {}",
+                    until
+                        .with_timezone(&chrono::Local)
+                        .format(crate::format::clock_format())
+                ),
+            };
+            let label = capability.label();
+            let title = format!("{}{}", label[..1].to_uppercase(), &label[1..]);
+            block = block.child(control_row(
+                title,
+                until,
+                small_button(
+                    SharedString::from(format!("mcp-revoke-{}", capability.key())),
+                    "Revoke",
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    agent_api::approvals::revoke_approval(capability, cx)
+                })),
+            ));
+        }
+        block
     }
 
     fn install_row(&self, index: usize, target: Target, cx: &mut Context<Self>) -> Div {

@@ -86,6 +86,7 @@ fn serialize(policy: &AgentPolicy) -> String {
         ("calendar", policy.calendar.to_string()),
         ("transcripts", policy.transcripts.to_string()),
         ("meetings", policy.meetings.to_string()),
+        ("mail", policy.mail.to_string()),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}"))
@@ -110,6 +111,7 @@ fn parse(text: &str) -> AgentPolicy {
             "calendar" => policy.calendar = flag,
             "transcripts" => policy.transcripts = flag,
             "meetings" => policy.meetings = flag,
+            "mail" => policy.mail = flag,
             _ => {}
         }
     }
@@ -137,6 +139,7 @@ mod tests {
             calendar: true,
             transcripts: true,
             meetings: true,
+            mail: true,
         };
         assert_eq!(parse(&serialize(&policy)), policy);
     }

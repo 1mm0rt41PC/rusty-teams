@@ -11,6 +11,7 @@ use store::{
 use tokio::sync::mpsc::UnboundedSender;
 use tokio::sync::{Notify, Semaphore};
 
+use crate::approvals::{ApprovalChoice, ApprovalRequest, Approvals, Capability, Grant, Ticket};
 use crate::policy::AgentPolicy;
 use crate::source::{MeetingDraft, ReactionInfo};
 
@@ -273,6 +274,8 @@ pub enum UiEvent {
     },
     MeetingProposalsChanged,
     WakeupScheduled(Wakeup),
+    /// An approval request opened or closed, or a grant changed.
+    ApprovalsChanged,
 }
 
 #[derive(Default)]
@@ -294,6 +297,7 @@ pub struct AgentHub {
     proposal_permits: Arc<Semaphore>,
     store: Arc<Store>,
     ui: UnboundedSender<UiEvent>,
+    approvals: Approvals,
 }
 
 impl AgentHub {
@@ -305,6 +309,7 @@ impl AgentHub {
             }),
             wake: Notify::new(),
             proposal_permits: Arc::new(Semaphore::new(PROPOSAL_PERMITS)),
+            approvals: Approvals::new(store.clone()),
             store,
             ui,
         })
@@ -767,6 +772,42 @@ impl AgentHub {
         }
         self.wake.notify_waiters();
         let _ = self.ui.send(UiEvent::MeetingProposalsChanged);
+    }
+
+    /// Whether an agent may use `capability` now, or the ticket to wait for the user's answer.
+    pub fn ask_approval(
+        &self,
+        capability: Capability,
+        agent: Option<String>,
+        action: &str,
+        details: Vec<String>,
+    ) -> Ticket {
+        let ticket = self
+            .approvals
+            .ask(capability, agent, action, details, Utc::now());
+        if matches!(ticket, Ticket::Wait { .. }) {
+            let _ = self.ui.send(UiEvent::ApprovalsChanged);
+        }
+        ticket
+    }
+
+    pub fn answer_approval(&self, request_id: &str, choice: ApprovalChoice) -> bool {
+        let answered = self.approvals.answer(request_id, choice, Utc::now());
+        let _ = self.ui.send(UiEvent::ApprovalsChanged);
+        answered
+    }
+
+    pub fn pending_approvals(&self) -> Vec<ApprovalRequest> {
+        self.approvals.pending(Utc::now())
+    }
+
+    pub fn approval_grants(&self) -> Vec<(Capability, Grant)> {
+        self.approvals.grants(Utc::now())
+    }
+
+    pub fn revoke_approval(&self, capability: Capability) {
+        self.approvals.revoke(capability);
+        let _ = self.ui.send(UiEvent::ApprovalsChanged);
     }
 
     fn events_after(&self, cursor: u64) -> (Vec<Event>, u64) {

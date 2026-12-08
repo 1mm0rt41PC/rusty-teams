@@ -1,3 +1,4 @@
+pub mod approvals;
 pub mod body;
 pub mod bridge;
 pub mod meetings;
@@ -155,6 +156,9 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
         let _ = api.hub.restore_pending();
+        if demo {
+            approvals::seed_demo(&api.hub);
+        }
         if demo && api.hub.pending_meetings().is_empty() {
             let _ = api.hub.propose_meeting(
                 crate::demo::agent_meeting_draft(),

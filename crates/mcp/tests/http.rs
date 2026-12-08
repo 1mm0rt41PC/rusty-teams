@@ -5,10 +5,11 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use chrono::{DateTime, TimeZone, Utc};
 use mcp::{
-    Access, AgentHub, AgentPolicy, BusySlot, CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo,
-    ImageInfo, ImageKind, LinkInfo, Meeting, MeetingDraft, MeetingOutcome, MentionInfo,
-    MessageExtras, Outcome, PersonAvailability, QuoteInfo, ReactionInfo, ServerHandle, SourceError,
-    SourceFuture, TeamsSource, Transcript, TranscriptTurn,
+    Access, AgentHub, AgentPolicy, ApprovalChoice, ApprovalRequest, BusySlot, Capability,
+    CreatedMeeting, EncodedImage, FileInfo, ForwardedInfo, ImageInfo, ImageKind, LinkInfo,
+    MailDraft, MailFolderInfo, Meeting, MeetingDraft, MeetingOutcome, MentionInfo, MessageExtras,
+    Outcome, PersonAvailability, QuoteInfo, ReactionInfo, ServerHandle, SourceError, SourceFuture,
+    TeamsSource, Transcript, TranscriptTurn,
 };
 use rmcp::ServiceExt;
 use rmcp::model::{CallToolRequestParams, CallToolResult, ClientConfig};
@@ -30,6 +31,7 @@ const MEETING_CHAT: &str = "19:meeting_abc@thread.v2";
 const LIVE_MEETING_CHAT: &str = "19:meeting_live@thread.v2";
 const HIDDEN_MEETING_CHAT: &str = "19:meeting_hidden@thread.v2";
 const RICH_MESSAGE: &str = "m5";
+const SENT_MAIL_KEY: &str = "test.sent_mail";
 const RICH_IMAGE: &str = "0-1a2b3c4d";
 const PIXEL_PNG: [u8; 67] = [
     0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
@@ -44,6 +46,25 @@ struct FakeSource {
 }
 
 impl TeamsSource for FakeSource {
+    fn mail_folders(&self) -> SourceFuture<'_, Vec<MailFolderInfo>> {
+        Box::pin(async {
+            Ok(vec![MailFolderInfo {
+                folder_id: "inbox-id".to_owned(),
+                name: "Inbox".to_owned(),
+                unread: 2,
+                total: 9,
+                child_folders: 0,
+            }])
+        })
+    }
+
+    fn send_mail(&self, draft: MailDraft) -> SourceFuture<'_, ()> {
+        Box::pin(async move {
+            self.record_sent(&draft);
+            Ok(())
+        })
+    }
+
     fn store(&self) -> Result<Arc<Store>, SourceError> {
         Ok(self.store.clone())
     }
@@ -247,6 +268,15 @@ impl TeamsSource for FakeSource {
     }
 }
 
+impl FakeSource {
+    fn record_sent(&self, draft: &MailDraft) {
+        let mut sent = self.store.meta(SENT_MAIL_KEY).unwrap().unwrap_or_default();
+        sent.push_str(&draft.subject);
+        sent.push('\n');
+        self.store.set_meta(SENT_MAIL_KEY, &sent).unwrap();
+    }
+}
+
 struct Harness {
     store: Arc<Store>,
     hub: Arc<AgentHub>,
@@ -434,7 +464,7 @@ async fn raw_status(addr: std::net::SocketAddr, host: &str, authorization: Optio
 }
 
 #[tokio::test]
-async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
+async fn lists_every_tool_and_marks_reads_read_only() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
     let tools = client.list_all_tools().await.unwrap();
@@ -450,30 +480,55 @@ async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
             "add_reaction",
             "create_meeting",
             "schedule_wakeup",
+            "send_email",
+            "reply_email",
+            "move_email",
+            "create_event",
+            "update_event",
+            "delete_event",
+            "respond_to_event",
         ]
         .contains(&tool.name.as_ref());
         assert_eq!(read_only == Some(true), !writes, "{}", tool.name);
         if writes {
             let annotations = tool.annotations.as_ref().unwrap();
             assert_eq!(annotations.read_only_hint, Some(false), "{}", tool.name);
-            assert_eq!(annotations.destructive_hint, Some(false), "{}", tool.name);
+            assert_eq!(
+                annotations.destructive_hint,
+                Some(tool.name == "delete_event"),
+                "{}",
+                tool.name
+            );
         }
     }
     assert_eq!(
         names,
         [
             "add_reaction",
+            "create_event",
             "create_meeting",
+            "delete_event",
             "find_availability",
             "get_image",
             "get_transcript",
             "list_channels",
             "list_chats",
+            "list_emails",
+            "list_events",
+            "list_mail_folders",
             "list_meetings",
+            "move_email",
+            "read_all_emails",
+            "read_email",
+            "read_event",
             "read_messages",
             "recent_messages",
+            "reply_email",
+            "respond_to_event",
             "schedule_wakeup",
             "search_messages",
+            "send_email",
+            "update_event",
             "wait_for_event",
             "write_message"
         ]
@@ -1814,5 +1869,68 @@ async fn meetings_need_the_permission_and_go_through_review() {
     assert_eq!(
         (body["state"].as_str(), body["join_url"].as_str()),
         (Some("created"), Some("https://teams.example/new"))
+    );
+}
+
+/// Answers the next approval request the way the user would click it in the toast.
+fn answer_next(
+    hub: &Arc<AgentHub>,
+    choice: ApprovalChoice,
+) -> tokio::task::JoinHandle<ApprovalRequest> {
+    let hub = hub.clone();
+    tokio::spawn(async move {
+        loop {
+            if let Some(request) = hub.pending_approvals().into_iter().next() {
+                hub.answer_approval(&request.id, choice);
+                return request;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+}
+
+#[tokio::test]
+async fn email_tools_need_the_switch_and_the_users_yes() {
+    let harness = Harness::start(true).await;
+    let client = harness.client().await;
+    let (error, text) = call(&client, "list_mail_folders", json!({})).await;
+    assert!(
+        error && text.contains("email access is turned off"),
+        "{text}"
+    );
+    harness.hub.set_policy(AgentPolicy {
+        mail: true,
+        ..harness.hub.policy()
+    });
+
+    let clicked = answer_next(&harness.hub, ApprovalChoice::Once);
+    let (error, text) = call(&client, "list_mail_folders", json!({"agent": "claude"})).await;
+    let request = clicked.await.unwrap();
+    assert!(!error, "{text}");
+    assert_eq!(json_of(&text)["folders"][0]["name"], "Inbox");
+    assert_eq!(
+        (request.capability, request.agent.as_deref()),
+        (Capability::MailRead, Some("claude"))
+    );
+
+    let clicked = answer_next(&harness.hub, ApprovalChoice::Deny);
+    let send = json!({"to": ["Bo@Example.com"], "subject": "Plan", "body": "Hello Bo"});
+    let (error, text) = call(&client, "send_email", send.clone()).await;
+    let request = clicked.await.unwrap();
+    assert!(error && text.contains("declined"), "{text}");
+    assert_eq!(request.capability, Capability::MailSend);
+    assert!(request.details.contains(&"To: bo@example.com".to_owned()));
+    assert_eq!(harness.store.meta(SENT_MAIL_KEY).unwrap(), None);
+
+    let clicked = answer_next(&harness.hub, ApprovalChoice::TenMinutes);
+    let (error, text) = call(&client, "send_email", send.clone()).await;
+    clicked.await.unwrap();
+    assert!(!error, "{text}");
+    let (error, _) = call(&client, "send_email", send).await;
+    assert!(!error);
+    assert!(harness.hub.pending_approvals().is_empty());
+    assert_eq!(
+        harness.store.meta(SENT_MAIL_KEY).unwrap().as_deref(),
+        Some("Plan\nPlan\n")
     );
 }

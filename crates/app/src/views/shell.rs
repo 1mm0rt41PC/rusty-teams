@@ -7,6 +7,7 @@ use gpui_kit::*;
 
 use super::actions::{NewChat, OpenSwitcher, ReplyToHovered, ToggleCallMute};
 use super::activity_panel::{ActivityPanel, ActivityPanelEvent};
+use super::approval_toast::ApprovalToasts;
 use super::calendar_event_dialog::{EventPeek, EventPeekEvent};
 use super::calendar_view::CalendarView;
 use super::call_pop_out::zoom_listener;
@@ -236,12 +237,14 @@ pub struct AppShell {
     /// Cold-start email prompt (ADR 0031); `Some` only while [`Mode::needs_email_prompt`] holds.
     email_prompt: Option<Entity<ColdStartEmailPrompt>>,
     toasts: NoticeToasts,
+    approval_toasts: ApprovalToasts,
     user_input: Arc<UserInput>,
     _subscription: Subscription,
     _panel_subscriptions: [Subscription; 2],
     _sidebar_subscription: Subscription,
     _agents_subscription: Option<Subscription>,
     _agent_subscription: Option<Subscription>,
+    _agent_api_observation: Option<Subscription>,
     _escape_observation: Subscription,
     _activation_observation: Subscription,
     _appearance_observation: Subscription,
@@ -375,6 +378,8 @@ impl AppShell {
                 );
             }),
         ];
+        let agent_api_observation =
+            crate::agent_api::handle(cx).map(|api| cx.observe(&api, |_, _, cx| cx.notify()));
         let agent_subscription = crate::agents::runs_handle(cx).map(|runs| {
             cx.subscribe_in(
                 &runs,
@@ -527,12 +532,14 @@ impl AppShell {
             splash: Splash::default(),
             email_prompt,
             toasts: NoticeToasts::default(),
+            approval_toasts: ApprovalToasts::default(),
             user_input,
             _subscription: subscription,
             _panel_subscriptions: panel_subscriptions,
             _sidebar_subscription: sidebar_subscription,
             _agents_subscription: agents_subscription,
             _agent_subscription: agent_subscription,
+            _agent_api_observation: agent_api_observation,
             _escape_observation: escape_observation,
             _activation_observation: activation_observation,
             _appearance_observation: appearance_observation,
@@ -1190,6 +1197,8 @@ impl Render for AppShell {
         }
         let notice = self.state.read(cx).notice.clone();
         self.toasts.sync(&self.state, notice.as_ref(), window, cx);
+        let approvals = crate::agent_api::approvals::pending_approvals(cx);
+        self.approval_toasts.sync(&approvals, window, cx);
         let update_failure = match &self.update {
             UpdateStatus::Failed(message) => Some(message.clone()),
             _ => None,

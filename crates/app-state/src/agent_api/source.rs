@@ -4,7 +4,9 @@ use std::time::Duration;
 use chatsvc::{Attendee, Calendar, NewEvent, Repeat, Transcripts};
 use chrono::{DateTime, Utc};
 use mcp::{
-    BusySlot, CreatedMeeting, EncodedImage, Meeting, MeetingDraft, MessageExtras,
+    BusySlot, CalendarEntry, CalendarEventChanges, CreatedMeeting, EncodedImage, EventPerson,
+    EventResponse, MailAttachmentInfo, MailContent, MailDraft, MailFilter, MailFolderInfo,
+    MailItem, MailPerson, Meeting, MeetingDraft, MessageExtras, NewCalendarEvent,
     PersonAvailability, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
 };
 use store::{MessageRecord, Store};
@@ -16,6 +18,7 @@ use crate::backend::Engine;
 
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
 const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
+const GUEST_ORG_NO_MAIL: &str = "the mailbox is not available while a guest org is open";
 
 pub struct AppSource {
     store: Arc<Store>,
@@ -45,6 +48,99 @@ impl AppSource {
             return Err(SourceError::Failed(GUEST_ORG_NO_CALENDAR.to_owned()));
         }
         Ok(Calendar::new(session))
+    }
+
+    /// Graph for the signed-in user's own mailbox and calendar; a guest org has neither.
+    fn mailbox(&self, guest_error: &str) -> Result<&graph::Graph, SourceError> {
+        let graph = self.engine()?.remote();
+        if graph.session().tenant().is_some() {
+            return Err(SourceError::Failed(guest_error.to_owned()));
+        }
+        Ok(graph)
+    }
+}
+
+fn failed(error: impl std::fmt::Display) -> SourceError {
+    SourceError::Failed(error.to_string())
+}
+
+fn mail_person(address: graph::MailAddress) -> MailPerson {
+    MailPerson {
+        name: address.name,
+        address: address.address,
+    }
+}
+
+fn mail_people(addresses: Vec<graph::MailAddress>) -> Vec<MailPerson> {
+    addresses.into_iter().map(mail_person).collect()
+}
+
+fn mail_item(summary: graph::MailSummary) -> MailItem {
+    MailItem {
+        message_id: summary.id,
+        conversation_id: summary.conversation_id,
+        folder_id: summary.folder_id,
+        subject: summary.subject,
+        from: summary.from.map(mail_person),
+        to: mail_people(summary.to),
+        received_at: summary.received_at,
+        preview: summary.preview,
+        is_read: summary.is_read,
+        has_attachments: summary.has_attachments,
+        importance: summary.importance,
+        flagged: summary.flagged,
+    }
+}
+
+fn mail_content(message: graph::MailDetail) -> MailContent {
+    MailContent {
+        item: mail_item(message.summary),
+        cc: mail_people(message.cc),
+        bcc: mail_people(message.bcc),
+        reply_to: mail_people(message.reply_to),
+        sent_at: message.sent_at,
+        body: message.body,
+        web_link: message.web_link,
+        attachments: message
+            .attachments
+            .into_iter()
+            .map(|attachment| MailAttachmentInfo {
+                name: attachment.name,
+                size: attachment.size,
+                content_type: attachment.content_type,
+            })
+            .collect(),
+    }
+}
+
+fn calendar_entry(event: graph::CalendarEvent) -> CalendarEntry {
+    CalendarEntry {
+        event_id: event.id,
+        subject: event.subject,
+        start: event.start,
+        end: event.end,
+        all_day: event.all_day,
+        location: event.location,
+        organizer: event.organizer.map(mail_person),
+        attendees: event
+            .attendees
+            .into_iter()
+            .map(|attendee| EventPerson {
+                person: mail_person(attendee.person),
+                kind: attendee.kind,
+                response: attendee.response,
+            })
+            .collect(),
+        preview: event.preview,
+        body: event.body,
+        online_meeting: event.online,
+        join_url: event.join_url,
+        show_as: event.show_as,
+        my_response: event.my_response,
+        is_organizer: event.is_organizer,
+        cancelled: event.cancelled,
+        series_master_id: event.series_master_id,
+        web_link: event.web_link,
     }
 }
 
@@ -230,6 +326,213 @@ impl TeamsSource for AppSource {
             Ok(CreatedMeeting {
                 join_url: created.join_url,
             })
+        })
+    }
+
+    fn mail_folders(&self) -> SourceFuture<'_, Vec<MailFolderInfo>> {
+        Box::pin(async move {
+            let folders = self
+                .mailbox(GUEST_ORG_NO_MAIL)?
+                .mail_folders()
+                .await
+                .map_err(failed)?;
+            Ok(folders
+                .into_iter()
+                .map(|folder| MailFolderInfo {
+                    folder_id: folder.id,
+                    name: folder.name,
+                    unread: folder.unread,
+                    total: folder.total,
+                    child_folders: folder.child_folders,
+                })
+                .collect())
+        })
+    }
+
+    fn list_mail(&self, filter: MailFilter) -> SourceFuture<'_, Vec<MailItem>> {
+        Box::pin(async move {
+            let query = graph::MailListQuery {
+                folder: filter.folder,
+                top: filter.limit,
+                skip: filter.skip,
+                unread_only: filter.unread_only,
+                search: filter.search,
+            };
+            let messages = self
+                .mailbox(GUEST_ORG_NO_MAIL)?
+                .mail_messages(&query)
+                .await
+                .map_err(failed)?;
+            Ok(messages.into_iter().map(mail_item).collect())
+        })
+    }
+
+    fn read_mail<'a>(&'a self, message_id: &'a str) -> SourceFuture<'a, MailContent> {
+        Box::pin(async move {
+            let message = self
+                .mailbox(GUEST_ORG_NO_MAIL)?
+                .mail_detail(message_id)
+                .await
+                .map_err(failed)?;
+            Ok(mail_content(message))
+        })
+    }
+
+    fn mark_mail_read<'a>(&'a self, message_id: &'a str, read: bool) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            self.mailbox(GUEST_ORG_NO_MAIL)?
+                .set_mail_read_state(message_id, read)
+                .await
+                .map_err(failed)
+        })
+    }
+
+    fn send_mail(&self, draft: MailDraft) -> SourceFuture<'_, ()> {
+        Box::pin(async move {
+            let mail = graph::NewMail {
+                to: draft.to,
+                cc: draft.cc,
+                bcc: draft.bcc,
+                subject: draft.subject,
+                body: draft.body,
+                html: draft.html,
+            };
+            self.mailbox(GUEST_ORG_NO_MAIL)?
+                .send_mail(&mail)
+                .await
+                .map_err(failed)
+        })
+    }
+
+    fn reply_mail<'a>(
+        &'a self,
+        message_id: &'a str,
+        comment: &'a str,
+        reply_all: bool,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            self.mailbox(GUEST_ORG_NO_MAIL)?
+                .reply_mail(message_id, comment, reply_all)
+                .await
+                .map_err(failed)
+        })
+    }
+
+    fn move_mail<'a>(
+        &'a self,
+        message_id: &'a str,
+        destination: &'a str,
+    ) -> SourceFuture<'a, String> {
+        Box::pin(async move {
+            self.mailbox(GUEST_ORG_NO_MAIL)?
+                .move_mail(message_id, destination)
+                .await
+                .map_err(failed)
+        })
+    }
+
+    fn calendar_events(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+        limit: usize,
+    ) -> SourceFuture<'_, Vec<CalendarEntry>> {
+        Box::pin(async move {
+            let events = self
+                .mailbox(GUEST_ORG_NO_CALENDAR)?
+                .calendar_events(start, end, limit)
+                .await
+                .map_err(failed)?;
+            Ok(events.into_iter().map(calendar_entry).collect())
+        })
+    }
+
+    fn calendar_event<'a>(&'a self, event_id: &'a str) -> SourceFuture<'a, CalendarEntry> {
+        Box::pin(async move {
+            let event = self
+                .mailbox(GUEST_ORG_NO_CALENDAR)?
+                .calendar_event(event_id)
+                .await
+                .map_err(failed)?;
+            Ok(calendar_entry(event))
+        })
+    }
+
+    fn create_event(&self, event: NewCalendarEvent) -> SourceFuture<'_, CalendarEntry> {
+        Box::pin(async move {
+            let draft = graph::EventDraft {
+                subject: event.subject,
+                start: event.start,
+                end: event.end,
+                all_day: event.all_day,
+                location: event.location,
+                attendees: event.attendees,
+                optional_attendees: event.optional_attendees,
+                body: event.body,
+                online_meeting: event.online_meeting,
+                show_as: event.show_as,
+                reminder_minutes: event.reminder_minutes,
+            };
+            let created = self
+                .mailbox(GUEST_ORG_NO_CALENDAR)?
+                .create_calendar_event(&draft)
+                .await
+                .map_err(failed)?;
+            Ok(calendar_entry(created))
+        })
+    }
+
+    fn update_event<'a>(
+        &'a self,
+        event_id: &'a str,
+        changes: CalendarEventChanges,
+    ) -> SourceFuture<'a, CalendarEntry> {
+        Box::pin(async move {
+            let changes = graph::EventChanges {
+                subject: changes.subject,
+                start: changes.start,
+                end: changes.end,
+                all_day: changes.all_day,
+                location: changes.location,
+                attendees: changes.attendees,
+                body: changes.body,
+                show_as: changes.show_as,
+            };
+            let updated = self
+                .mailbox(GUEST_ORG_NO_CALENDAR)?
+                .update_calendar_event(event_id, &changes)
+                .await
+                .map_err(failed)?;
+            Ok(calendar_entry(updated))
+        })
+    }
+
+    fn delete_event<'a>(&'a self, event_id: &'a str) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            self.mailbox(GUEST_ORG_NO_CALENDAR)?
+                .delete_calendar_event(event_id)
+                .await
+                .map_err(failed)
+        })
+    }
+
+    fn respond_event<'a>(
+        &'a self,
+        event_id: &'a str,
+        response: EventResponse,
+        comment: Option<String>,
+        send_response: bool,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async move {
+            let reply = match response {
+                EventResponse::Accept => graph::EventReply::Accept,
+                EventResponse::Tentative => graph::EventReply::Tentative,
+                EventResponse::Decline => graph::EventReply::Decline,
+            };
+            self.mailbox(GUEST_ORG_NO_CALENDAR)?
+                .respond_calendar_event(event_id, reply, comment.as_deref(), send_response)
+                .await
+                .map_err(failed)
         })
     }
 

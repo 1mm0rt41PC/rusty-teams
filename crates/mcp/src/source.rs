@@ -157,6 +157,161 @@ pub struct EncodedImage {
     pub height: u32,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailPerson {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub address: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailFolderInfo {
+    pub folder_id: String,
+    pub name: String,
+    pub unread: u64,
+    pub total: u64,
+    pub child_folders: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailItem {
+    pub message_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub folder_id: Option<String>,
+    pub subject: String,
+    pub from: Option<MailPerson>,
+    pub to: Vec<MailPerson>,
+    pub received_at: Option<DateTime<Utc>>,
+    pub preview: String,
+    pub is_read: bool,
+    pub has_attachments: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub importance: Option<String>,
+    pub flagged: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailAttachmentInfo {
+    pub name: String,
+    pub size: Option<u64>,
+    #[serde(rename = "type")]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MailContent {
+    #[serde(flatten)]
+    pub item: MailItem,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub cc: Vec<MailPerson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub bcc: Vec<MailPerson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reply_to: Vec<MailPerson>,
+    pub sent_at: Option<DateTime<Utc>>,
+    pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_link: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<MailAttachmentInfo>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailFilter {
+    /// Folder id or well-known name. `None`: every folder.
+    pub folder: Option<String>,
+    pub limit: usize,
+    pub skip: usize,
+    pub unread_only: bool,
+    pub search: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MailDraft {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub body: String,
+    pub html: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct EventPerson {
+    #[serde(flatten)]
+    pub person: MailPerson,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CalendarEntry {
+    pub event_id: String,
+    pub subject: String,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub all_day: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub location: Option<String>,
+    pub organizer: Option<MailPerson>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub attendees: Vec<EventPerson>,
+    pub preview: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    pub online_meeting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub join_url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_as: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub my_response: Option<String>,
+    pub is_organizer: bool,
+    pub cancelled: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub series_master_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_link: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NewCalendarEvent {
+    pub subject: String,
+    pub start: DateTime<Utc>,
+    pub end: DateTime<Utc>,
+    pub all_day: bool,
+    pub location: Option<String>,
+    pub attendees: Vec<String>,
+    pub optional_attendees: Vec<String>,
+    pub body: String,
+    pub online_meeting: bool,
+    pub show_as: Option<String>,
+    pub reminder_minutes: Option<u32>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CalendarEventChanges {
+    pub subject: Option<String>,
+    pub start: Option<DateTime<Utc>>,
+    pub end: Option<DateTime<Utc>>,
+    pub all_day: Option<bool>,
+    pub location: Option<String>,
+    pub attendees: Option<Vec<String>>,
+    pub body: Option<String>,
+    pub show_as: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EventResponse {
+    Accept,
+    Tentative,
+    Decline,
+}
+
 pub trait TeamsSource: Send + Sync + 'static {
     fn store(&self) -> Result<Arc<Store>, SourceError>;
 
@@ -210,5 +365,82 @@ pub trait TeamsSource: Send + Sync + 'static {
 
     fn create_meeting(&self, _draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
         Box::pin(async { Err(SourceError::Unsupported("create_meeting")) })
+    }
+
+    fn mail_folders(&self) -> SourceFuture<'_, Vec<MailFolderInfo>> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn list_mail(&self, _filter: MailFilter) -> SourceFuture<'_, Vec<MailItem>> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn read_mail<'a>(&'a self, _message_id: &'a str) -> SourceFuture<'a, MailContent> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn mark_mail_read<'a>(&'a self, _message_id: &'a str, _read: bool) -> SourceFuture<'a, ()> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn send_mail(&self, _draft: MailDraft) -> SourceFuture<'_, ()> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn reply_mail<'a>(
+        &'a self,
+        _message_id: &'a str,
+        _comment: &'a str,
+        _reply_all: bool,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    /// Returns the moved message's new id.
+    fn move_mail<'a>(
+        &'a self,
+        _message_id: &'a str,
+        _destination: &'a str,
+    ) -> SourceFuture<'a, String> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn calendar_events(
+        &self,
+        _start: DateTime<Utc>,
+        _end: DateTime<Utc>,
+        _limit: usize,
+    ) -> SourceFuture<'_, Vec<CalendarEntry>> {
+        Box::pin(async { Err(SourceError::Unsupported("calendar events")) })
+    }
+
+    fn calendar_event<'a>(&'a self, _event_id: &'a str) -> SourceFuture<'a, CalendarEntry> {
+        Box::pin(async { Err(SourceError::Unsupported("calendar events")) })
+    }
+
+    fn create_event(&self, _event: NewCalendarEvent) -> SourceFuture<'_, CalendarEntry> {
+        Box::pin(async { Err(SourceError::Unsupported("calendar events")) })
+    }
+
+    fn update_event<'a>(
+        &'a self,
+        _event_id: &'a str,
+        _changes: CalendarEventChanges,
+    ) -> SourceFuture<'a, CalendarEntry> {
+        Box::pin(async { Err(SourceError::Unsupported("calendar events")) })
+    }
+
+    fn delete_event<'a>(&'a self, _event_id: &'a str) -> SourceFuture<'a, ()> {
+        Box::pin(async { Err(SourceError::Unsupported("calendar events")) })
+    }
+
+    fn respond_event<'a>(
+        &'a self,
+        _event_id: &'a str,
+        _response: EventResponse,
+        _comment: Option<String>,
+        _send_response: bool,
+    ) -> SourceFuture<'a, ()> {
+        Box::pin(async { Err(SourceError::Unsupported("calendar events")) })
     }
 }
