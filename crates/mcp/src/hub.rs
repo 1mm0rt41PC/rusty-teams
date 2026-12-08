@@ -781,14 +781,19 @@ impl AgentHub {
         agent: Option<String>,
         action: &str,
         details: Vec<String>,
+        fingerprint: &str,
     ) -> Ticket {
-        let ticket = self
-            .approvals
-            .ask(capability, agent, action, details, Utc::now());
+        let ticket =
+            self.approvals
+                .ask(capability, agent, action, details, fingerprint, Utc::now());
         if matches!(ticket, Ticket::Wait { .. }) {
             let _ = self.ui.send(UiEvent::ApprovalsChanged);
         }
         ticket
+    }
+
+    pub fn claim_approval(&self, capability: Capability, key: &str) -> bool {
+        self.approvals.claim(capability, key, Utc::now())
     }
 
     pub fn answer_approval(&self, request_id: &str, choice: ApprovalChoice) -> bool {

@@ -3,19 +3,19 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, FixedOffset, NaiveTime, Utc};
 use rmcp::handler::server::wrapper::Parameters;
 use rmcp::model::{ProgressNotificationParam, RequestMetaObject};
 use rmcp::service::Peer;
 use rmcp::{RoleServer, schemars, tool, tool_router};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::approvals::{Capability, REQUEST_LIFETIME_MINUTES, Ticket};
 use crate::meetings::valid_email;
 use crate::source::{
-    CalendarEntry, CalendarEventChanges, EventResponse, MailContent, MailDraft, MailFilter,
-    NewCalendarEvent,
+    CalendarEntry, CalendarEventChanges, EventResponse, Invitee, MailContent, MailDraft,
+    MailFilter, MailItem, NewCalendarEvent,
 };
 use crate::tools::{
     CALENDAR_DISABLED, PROGRESS_INTERVAL, TeamsTools, ensure_short, failure, render,
@@ -27,6 +27,8 @@ const DECLINED: &str = "the user declined this in rusty-teams; do not ask again 
 const EXPIRED: &str =
     "the approval request expired without an answer; ask the user before trying again";
 const TOO_MANY: &str = "too many approval requests wait for the user; wait for an answer first";
+const ALREADY_USED: &str =
+    "the user allowed this once and an identical call already used it; call again to ask the user";
 const APPROVAL_WAIT: Duration = Duration::from_secs(50);
 const DEFAULT_MAIL_FOLDER: &str = "inbox";
 const ALL_FOLDERS: &str = "all";
@@ -163,10 +165,10 @@ pub struct ReadEventParams {
 pub struct CreateEventParams {
     /// Title.
     pub subject: String,
-    /// Start, ISO 8601 with offset. For all_day only the date counts.
-    pub start: DateTime<Utc>,
+    /// Start, ISO 8601 with offset. For all_day only the date counts, as written.
+    pub start: DateTime<FixedOffset>,
     /// End, ISO 8601 with offset, at most 14 days after start. For all_day the day after the last day.
-    pub end: DateTime<Utc>,
+    pub end: DateTime<FixedOffset>,
     /// An all-day event.
     pub all_day: Option<bool>,
     /// Place, free text.
@@ -194,13 +196,13 @@ pub struct UpdateEventParams {
     /// event_id from list_events.
     pub event_id: String,
     pub subject: Option<String>,
-    /// New start, ISO 8601 with offset.
-    pub start: Option<DateTime<Utc>>,
-    /// New end, ISO 8601 with offset.
-    pub end: Option<DateTime<Utc>>,
+    /// New start, ISO 8601 with offset. For all_day only the date counts, as written.
+    pub start: Option<DateTime<FixedOffset>>,
+    /// New end, ISO 8601 with offset. For all_day the day after the last day.
+    pub end: Option<DateTime<FixedOffset>>,
     pub all_day: Option<bool>,
     pub location: Option<String>,
-    /// The complete new list of required attendees; replaces the old one and sends updates.
+    /// The complete new list of required attendees; replaces the old one and sends updates. Optional attendees and rooms stay.
     pub attendees: Option<Vec<String>>,
     /// New description, plain text.
     pub body: Option<String>,
@@ -234,13 +236,84 @@ pub struct RespondEventParams {
     pub agent: Option<String>,
 }
 
+/// What the user approves. `call` holds everything the call would do: a "once" answer covers
+/// exactly one call with this content, whatever the shown details leave out.
+pub(crate) struct Ask<'a> {
+    capability: Capability,
+    agent: Option<String>,
+    action: &'a str,
+    details: Vec<String>,
+    call: Value,
+}
+
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 fn excerpt(text: &str, limit: usize) -> String {
-    let flat: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = flat(text);
     if flat.chars().count() <= limit {
         return flat;
     }
     let kept: String = flat.chars().take(limit).collect();
     format!("{}...", kept.trim_end())
+}
+
+/// The text of HTML, roughly: tags dropped, common entities decoded.
+fn visible_text(html: &str) -> String {
+    let mut text = String::with_capacity(html.len());
+    let mut in_tag = false;
+    for character in html.chars() {
+        match character {
+            '<' => in_tag = true,
+            '>' if in_tag => {
+                in_tag = false;
+                text.push(' ');
+            }
+            _ if !in_tag => text.push(character),
+            _ => {}
+        }
+    }
+    text.replace("&nbsp;", " ")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&amp;", "&")
+}
+
+/// The start of a body for the approval, with its full length when the start is not all of it.
+fn body_detail(body: &str, html: bool) -> String {
+    let characters = body.chars().count();
+    if html {
+        return format!(
+            "HTML, {characters} characters: {}",
+            excerpt(&visible_text(body), DETAIL_EXCERPT)
+        );
+    }
+    let shown = excerpt(body, DETAIL_EXCERPT);
+    if flat(body).chars().count() > DETAIL_EXCERPT {
+        format!("{shown} ({characters} characters)")
+    } else {
+        shown
+    }
+}
+
+fn mail_label(item: &MailItem) -> Vec<String> {
+    let mut label = vec![format!(
+        "Subject: {}",
+        excerpt(&item.subject, DETAIL_EXCERPT)
+    )];
+    if let Some(from) = &item.from {
+        label.push(format!("From: {}", from.address));
+    }
+    if let Some(received) = item.received_at {
+        label.push(format!(
+            "Received: {} UTC",
+            received.format("%Y-%m-%d %H:%M")
+        ));
+    }
+    label
 }
 
 fn clean_addresses(field: &str, addresses: &[String]) -> Result<Vec<String>, String> {
@@ -269,8 +342,19 @@ fn folder_label(folder: Option<&str>) -> String {
     folder.unwrap_or("every folder").to_owned()
 }
 
+/// One line: line breaks and other control characters become spaces.
 fn clean_subject(subject: &str) -> Result<String, String> {
-    let subject = subject.trim();
+    let line: String = subject
+        .chars()
+        .map(|character| {
+            if character.is_control() {
+                ' '
+            } else {
+                character
+            }
+        })
+        .collect();
+    let subject = line.trim();
     if subject.chars().count() > MAX_SUBJECT_CHARACTERS {
         return Err(format!(
             "subject is longer than {MAX_SUBJECT_CHARACTERS} characters"
@@ -303,13 +387,35 @@ fn bounded_body(mut content: MailContent) -> serde_json::Value {
     value
 }
 
+fn midnight(time: DateTime<Utc>) -> DateTime<Utc> {
+    time.date_naive().and_time(NaiveTime::MIN).and_utc()
+}
+
+/// A timed event in UTC; an all-day event on the date the agent wrote, as midnight UTC.
+fn event_time(time: DateTime<FixedOffset>, all_day: bool) -> DateTime<Utc> {
+    if all_day {
+        time.date_naive().and_time(NaiveTime::MIN).and_utc()
+    } else {
+        time.with_timezone(&Utc)
+    }
+}
+
 fn when(event_start: DateTime<Utc>, event_end: DateTime<Utc>, all_day: bool) -> String {
     if all_day {
-        format!(
-            "When: {} - {} (all day, UTC dates)",
-            event_start.format("%Y-%m-%d"),
-            event_end.format("%Y-%m-%d")
-        )
+        // The end of an all-day event is the day after its last day.
+        let first = event_start.date_naive();
+        let last = (event_end - chrono::Duration::days(1))
+            .date_naive()
+            .max(first);
+        if last == first {
+            format!("When: {} (all day)", first.format("%Y-%m-%d"))
+        } else {
+            format!(
+                "When: {} to {} (all day)",
+                first.format("%Y-%m-%d"),
+                last.format("%Y-%m-%d")
+            )
+        }
     } else {
         format!(
             "When: {} - {} UTC",
@@ -332,7 +438,11 @@ pub fn new_event(params: &CreateEventParams) -> Result<NewCalendarEvent, String>
         return Err("subject is empty".to_owned());
     }
     let all_day = params.all_day.unwrap_or(false);
-    check_window(params.start, params.end, all_day)?;
+    let (start, end) = (
+        event_time(params.start, all_day),
+        event_time(params.end, all_day),
+    );
+    check_window(start, end, all_day)?;
     let attendees = clean_addresses("attendees", params.attendees.as_deref().unwrap_or_default())?;
     let optional_attendees = clean_addresses(
         "optional_attendees",
@@ -357,8 +467,8 @@ pub fn new_event(params: &CreateEventParams) -> Result<NewCalendarEvent, String>
     }
     Ok(NewCalendarEvent {
         subject,
-        start: params.start,
-        end: params.end,
+        start,
+        end,
         all_day,
         location: params
             .location
@@ -426,8 +536,52 @@ fn draft_details(draft: &MailDraft) -> Vec<String> {
         details.push(format!("Bcc: {}", draft.bcc.join(", ")));
     }
     details.push(format!("Subject: {}", draft.subject));
-    details.push(excerpt(&draft.body, DETAIL_EXCERPT));
+    details.push(body_detail(&draft.body, draft.html));
     details
+}
+
+/// The required list as asked; optional attendees and rooms of the event stay.
+fn kept_invitees(required: &[String], current: &CalendarEntry) -> Vec<Invitee> {
+    let mut invitees: Vec<Invitee> = required
+        .iter()
+        .map(|address| Invitee {
+            address: address.clone(),
+            kind: "required".to_owned(),
+        })
+        .collect();
+    for attendee in &current.attendees {
+        let kind = attendee.kind.as_deref().unwrap_or("required");
+        let address = attendee.person.address.to_lowercase();
+        if kind != "required" && !required.contains(&address) {
+            invitees.push(Invitee {
+                address,
+                kind: kind.to_owned(),
+            });
+        }
+    }
+    invitees
+}
+
+/// Required attendees a new list adds and removes, for the approval.
+fn attendee_changes(required: &[String], current: &CalendarEntry) -> (Vec<String>, Vec<String>) {
+    let known: Vec<String> = current
+        .attendees
+        .iter()
+        .map(|attendee| attendee.person.address.to_lowercase())
+        .collect();
+    let added = required
+        .iter()
+        .filter(|address| !known.contains(address))
+        .cloned()
+        .collect();
+    let removed = current
+        .attendees
+        .iter()
+        .filter(|attendee| attendee.kind.as_deref().unwrap_or("required") == "required")
+        .map(|attendee| attendee.person.address.to_lowercase())
+        .filter(|address| !required.contains(address))
+        .collect();
+    (added, removed)
 }
 
 #[tool_router(router = workspace_router, vis = "pub(crate)")]
@@ -445,10 +599,13 @@ impl TeamsTools {
         self.mail_enabled()?;
         ensure_short(&[("agent", params.agent.as_deref().unwrap_or_default())])?;
         self.approved(
-            Capability::MailRead,
-            params.agent,
-            "List your mail folders",
-            Vec::new(),
+            Ask {
+                capability: Capability::MailRead,
+                agent: params.agent,
+                action: "List your mail folders",
+                details: Vec::new(),
+                call: json!({ "tool": "list_mail_folders" }),
+            },
             &meta,
             &client,
         )
@@ -491,10 +648,13 @@ impl TeamsTools {
             details.push(format!("Search: {search}"));
         }
         self.approved(
-            Capability::MailRead,
-            params.agent,
-            "List your emails",
-            details,
+            Ask {
+                capability: Capability::MailRead,
+                agent: params.agent,
+                action: "List your emails",
+                details,
+                call: json!({ "tool": "list_emails", "filter": filter }),
+            },
             &meta,
             &client,
         )
@@ -524,26 +684,33 @@ impl TeamsTools {
             ("message_id", &params.message_id),
             ("agent", params.agent.as_deref().unwrap_or_default()),
         ])?;
-        self.approved(
-            Capability::MailRead,
-            params.agent.clone(),
-            "Read an email",
-            Vec::new(),
-            &meta,
-            &client,
-        )
-        .await?;
+        // Fetched first to show the user which email; the agent gets it only after the yes.
         let mut content = self
             .source
             .read_mail(&params.message_id)
             .await
             .map_err(failure)?;
+        self.approved(
+            Ask {
+                capability: Capability::MailRead,
+                agent: params.agent.clone(),
+                action: "Read an email",
+                details: mail_label(&content.item),
+                call: json!({ "tool": "read_email", "message_id": params.message_id }),
+            },
+            &meta,
+            &client,
+        )
+        .await?;
         if params.mark_as_read.unwrap_or(false) && !content.item.is_read {
             self.approved(
-                Capability::MailOrganize,
-                params.agent,
-                "Mark an email read",
-                vec![format!("Subject: {}", content.item.subject)],
+                Ask {
+                    capability: Capability::MailOrganize,
+                    agent: params.agent,
+                    action: "Mark an email read",
+                    details: mail_label(&content.item),
+                    call: json!({ "tool": "mark_read", "message_ids": [&params.message_id] }),
+                },
                 &meta,
                 &client,
             )
@@ -583,10 +750,11 @@ impl TeamsTools {
             unread_only: params.unread_only.unwrap_or(true),
             search: params.search.filter(|search| !search.trim().is_empty()),
         };
+        // Outlook search ignores the unread filter.
         let mut details = vec![format!(
             "Folder: {}{}",
             folder_label(filter.folder.as_deref()),
-            if filter.unread_only {
+            if filter.unread_only && filter.search.is_none() {
                 ", unread only"
             } else {
                 ""
@@ -596,10 +764,13 @@ impl TeamsTools {
             details.push(format!("Search: {search}"));
         }
         self.approved(
-            Capability::MailRead,
-            params.agent.clone(),
-            "Read all matching emails",
-            details,
+            Ask {
+                capability: Capability::MailRead,
+                agent: params.agent.clone(),
+                action: "Read all matching emails",
+                details,
+                call: json!({ "tool": "read_all_emails", "filter": filter }),
+            },
             &meta,
             &client,
         )
@@ -609,17 +780,25 @@ impl TeamsTools {
             .list_mail(filter.clone())
             .await
             .map_err(failure)?;
-        let mark = params.mark_as_read.unwrap_or(false) && listed.iter().any(|item| !item.is_read);
+        let unread: Vec<&str> = listed
+            .iter()
+            .filter(|item| !item.is_read)
+            .map(|item| item.message_id.as_str())
+            .collect();
+        let mark = params.mark_as_read.unwrap_or(false) && !unread.is_empty();
         if mark {
             self.approved(
-                Capability::MailOrganize,
-                params.agent,
-                "Mark emails read",
-                vec![format!(
-                    "{} emails in {}",
-                    listed.iter().filter(|item| !item.is_read).count(),
-                    folder_label(filter.folder.as_deref())
-                )],
+                Ask {
+                    capability: Capability::MailOrganize,
+                    agent: params.agent,
+                    action: "Mark emails read",
+                    details: vec![format!(
+                        "{} emails in {}",
+                        unread.len(),
+                        folder_label(filter.folder.as_deref())
+                    )],
+                    call: json!({ "tool": "mark_read", "message_ids": unread }),
+                },
                 &meta,
                 &client,
             )
@@ -678,10 +857,13 @@ impl TeamsTools {
         ])?;
         let draft = mail_draft(&params)?;
         self.approved(
-            Capability::MailSend,
-            params.agent,
-            "Send an email",
-            draft_details(&draft),
+            Ask {
+                capability: Capability::MailSend,
+                agent: params.agent,
+                action: "Send an email",
+                details: draft_details(&draft),
+                call: json!({ "tool": "send_email", "draft": draft }),
+            },
             &meta,
             &client,
         )
@@ -732,7 +914,7 @@ impl TeamsTools {
             .map(|from| from.address.clone())
             .unwrap_or_default();
         let mut details = vec![
-            format!("Re: {}", original.item.subject),
+            format!("Re: {}", excerpt(&original.item.subject, DETAIL_EXCERPT)),
             format!("To: {sender}"),
         ];
         if reply_all {
@@ -745,16 +927,24 @@ impl TeamsTools {
                 .collect();
             details.push(format!("Also to: {}", others.join(", ")));
         }
-        details.push(excerpt(body, DETAIL_EXCERPT));
+        details.push(body_detail(body, false));
         self.approved(
-            Capability::MailSend,
-            params.agent,
-            if reply_all {
-                "Reply to all"
-            } else {
-                "Reply to an email"
+            Ask {
+                capability: Capability::MailSend,
+                agent: params.agent,
+                action: if reply_all {
+                    "Reply to all"
+                } else {
+                    "Reply to an email"
+                },
+                details,
+                call: json!({
+                    "tool": "reply_email",
+                    "message_id": params.message_id,
+                    "body": body,
+                    "reply_all": reply_all,
+                }),
             },
-            details,
             &meta,
             &client,
         )
@@ -786,20 +976,25 @@ impl TeamsTools {
         if destination.is_empty() {
             return Err("destination is empty".to_owned());
         }
-        let subject = self
+        let mut details = self
             .source
             .read_mail(&params.message_id)
             .await
-            .map(|content| content.item.subject)
+            .map(|content| mail_label(&content.item))
             .map_err(failure)?;
+        details.push(format!("To folder: {destination}"));
         self.approved(
-            Capability::MailOrganize,
-            params.agent,
-            "Move an email",
-            vec![
-                format!("Subject: {subject}"),
-                format!("To folder: {destination}"),
-            ],
+            Ask {
+                capability: Capability::MailOrganize,
+                agent: params.agent,
+                action: "Move an email",
+                details,
+                call: json!({
+                    "tool": "move_email",
+                    "message_id": params.message_id,
+                    "destination": destination,
+                }),
+            },
             &meta,
             &client,
         )
@@ -837,10 +1032,13 @@ impl TeamsTools {
             .unwrap_or(DEFAULT_EVENT_LIMIT)
             .clamp(1, MAX_EVENT_LIMIT);
         self.approved(
-            Capability::CalendarRead,
-            params.agent,
-            "List your calendar events",
-            vec![when(start, end, false)],
+            Ask {
+                capability: Capability::CalendarRead,
+                agent: params.agent,
+                action: "List your calendar events",
+                details: vec![when(start, end, false)],
+                call: json!({ "tool": "list_events", "start": start, "end": end, "limit": limit }),
+            },
             &meta,
             &client,
         )
@@ -868,20 +1066,24 @@ impl TeamsTools {
             ("event_id", &params.event_id),
             ("agent", params.agent.as_deref().unwrap_or_default()),
         ])?;
-        self.approved(
-            Capability::CalendarRead,
-            params.agent,
-            "Read a calendar event",
-            Vec::new(),
-            &meta,
-            &client,
-        )
-        .await?;
+        // Fetched first to show the user which event; the agent gets it only after the yes.
         let event = self
             .source
             .calendar_event(&params.event_id)
             .await
             .map_err(failure)?;
+        self.approved(
+            Ask {
+                capability: Capability::CalendarRead,
+                agent: params.agent,
+                action: "Read a calendar event",
+                details: event_label(&event),
+                call: json!({ "tool": "read_event", "event_id": params.event_id }),
+            },
+            &meta,
+            &client,
+        )
+        .await?;
         Ok(render(json!(event)))
     }
 
@@ -910,7 +1112,7 @@ impl TeamsTools {
         ])?;
         let event = new_event(&params)?;
         let mut details = vec![
-            format!("Event: {}", event.subject),
+            format!("Event: {}", excerpt(&event.subject, DETAIL_EXCERPT)),
             when(event.start, event.end, event.all_day),
         ];
         if let Some(location) = &event.location {
@@ -928,11 +1130,17 @@ impl TeamsTools {
         if event.online_meeting {
             details.push("With a Teams meeting link".to_owned());
         }
+        if !event.body.trim().is_empty() {
+            details.push(format!("Description: {}", body_detail(&event.body, false)));
+        }
         self.approved(
-            Capability::CalendarWrite,
-            params.agent,
-            "Create a calendar event",
-            details,
+            Ask {
+                capability: Capability::CalendarWrite,
+                agent: params.agent,
+                action: "Create a calendar event",
+                details,
+                call: json!({ "tool": "create_event", "event": event }),
+            },
             &meta,
             &client,
         )
@@ -970,6 +1178,35 @@ impl TeamsTools {
             .calendar_event(&params.event_id)
             .await
             .map_err(failure)?;
+        let required = params
+            .attendees
+            .as_deref()
+            .map(|attendees| clean_addresses("attendees", attendees))
+            .transpose()?;
+        if required
+            .as_ref()
+            .is_some_and(|required| required.len() > MAX_RECIPIENTS)
+        {
+            return Err(format!("at most {MAX_RECIPIENTS} attendees"));
+        }
+        // Start, end and all_day go together, so Outlook never reads a time as the wrong kind.
+        let all_day = params.all_day.unwrap_or(current.all_day);
+        let timing = params.start.is_some() || params.end.is_some() || params.all_day.is_some();
+        let mut start = params
+            .start
+            .map_or(current.start, |start| event_time(start, all_day));
+        let mut end = params
+            .end
+            .map_or(current.end, |end| event_time(end, all_day));
+        if all_day {
+            (start, end) = (midnight(start), midnight(end));
+            if params.end.is_none() && end <= start {
+                end = start + chrono::Duration::days(1);
+            }
+        }
+        if timing {
+            check_window(start, end, all_day)?;
+        }
         let changes = CalendarEventChanges {
             subject: params
                 .subject
@@ -977,68 +1214,57 @@ impl TeamsTools {
                 .map(clean_subject)
                 .transpose()?
                 .filter(|subject| !subject.is_empty()),
-            start: params.start,
-            end: params.end,
-            all_day: params.all_day,
+            start: timing.then_some(start),
+            end: timing.then_some(end),
+            all_day: timing.then_some(all_day),
             location: params.location.clone(),
-            attendees: params
-                .attendees
+            attendees: required
                 .as_deref()
-                .map(|attendees| clean_addresses("attendees", attendees))
-                .transpose()?,
+                .map(|required| kept_invitees(required, &current)),
             body: params.body.clone(),
             show_as: clean_show_as(params.show_as.as_deref())?,
         };
         if changes == CalendarEventChanges::default() {
             return Err("nothing to change".to_owned());
         }
-        if changes
-            .attendees
-            .as_ref()
-            .is_some_and(|attendees| attendees.len() > MAX_RECIPIENTS)
-        {
-            return Err(format!("at most {MAX_RECIPIENTS} attendees"));
-        }
-        let all_day = changes.all_day.unwrap_or(current.all_day);
-        check_window(
-            changes.start.unwrap_or(current.start),
-            changes.end.unwrap_or(current.end),
-            all_day,
-        )?;
         let mut details = event_label(&current);
         if let Some(subject) = &changes.subject {
-            details.push(format!("New title: {subject}"));
+            details.push(format!("New title: {}", excerpt(subject, DETAIL_EXCERPT)));
         }
-        if changes.start.is_some() || changes.end.is_some() || changes.all_day.is_some() {
-            details.push(format!(
-                "New {}",
-                when(
-                    changes.start.unwrap_or(current.start),
-                    changes.end.unwrap_or(current.end),
-                    all_day
-                )
-            ));
+        if timing {
+            details.push(format!("New {}", when(start, end, all_day)));
         }
         if let Some(location) = &changes.location {
             details.push(format!("New place: {location}"));
         }
-        if let Some(attendees) = &changes.attendees {
-            details.push(format!("Attendees: {}", attendees.join(", ")));
+        if let Some(required) = &required {
+            let (added, removed) = attendee_changes(required, &current);
+            details.push(format!("Required attendees: {}", required.join(", ")));
+            if !added.is_empty() {
+                details.push(format!("Invites: {}", added.join(", ")));
+            }
+            if !removed.is_empty() {
+                details.push(format!("Removes: {}", removed.join(", ")));
+            }
         }
         if let Some(body) = &changes.body {
-            details.push(format!(
-                "New description: {}",
-                excerpt(body, DETAIL_EXCERPT)
-            ));
+            details.push(format!("New description: {}", body_detail(body, false)));
         }
         if let Some(show_as) = &changes.show_as {
             details.push(format!("Show as: {show_as}"));
         }
         self.approved(
-            Capability::CalendarWrite,
-            params.agent,
-            "Change a calendar event",
-            details,
+            Ask {
+                capability: Capability::CalendarWrite,
+                agent: params.agent,
+                action: "Change a calendar event",
+                details,
+                call: json!({
+                    "tool": "update_event",
+                    "event_id": params.event_id,
+                    "changes": changes,
+                }),
+            },
             &meta,
             &client,
         )
@@ -1083,10 +1309,13 @@ impl TeamsTools {
             ));
         }
         self.approved(
-            Capability::CalendarWrite,
-            params.agent,
-            "Delete a calendar event",
-            details,
+            Ask {
+                capability: Capability::CalendarWrite,
+                agent: params.agent,
+                action: "Delete a calendar event",
+                details,
+                call: json!({ "tool": "delete_event", "event_id": params.event_id }),
+            },
             &meta,
             &client,
         )
@@ -1143,16 +1372,25 @@ impl TeamsTools {
             .as_deref()
             .filter(|text| !text.trim().is_empty())
         {
-            details.push(format!("Comment: {}", excerpt(comment, DETAIL_EXCERPT)));
+            details.push(format!("Comment: {}", body_detail(comment, false)));
         }
         if !send_response {
             details.push("The organizer is not told".to_owned());
         }
         self.approved(
-            Capability::CalendarWrite,
-            params.agent,
-            &format!("{label} an invitation"),
-            details,
+            Ask {
+                capability: Capability::CalendarWrite,
+                agent: params.agent,
+                action: &format!("{label} an invitation"),
+                details,
+                call: json!({
+                    "tool": "respond_to_event",
+                    "event_id": params.event_id,
+                    "response": label,
+                    "comment": params.comment,
+                    "send_response": send_response,
+                }),
+            },
             &meta,
             &client,
         )
@@ -1185,27 +1423,32 @@ impl TeamsTools {
     /// Waits for the user's yes, sending progress so the client keeps the call open.
     async fn approved(
         &self,
-        capability: Capability,
-        agent: Option<String>,
-        action: &str,
-        details: Vec<String>,
+        ask: Ask<'_>,
         meta: &RequestMetaObject,
         client: &Peer<RoleServer>,
     ) -> Result<(), String> {
-        let mut answer = match self.hub.ask_approval(capability, agent, action, details) {
+        let capability = ask.capability;
+        let fingerprint = ask.call.to_string();
+        let ticket =
+            self.hub
+                .ask_approval(capability, ask.agent, ask.action, ask.details, &fingerprint);
+        let (key, mut answer) = match ticket {
             Ticket::Granted => return Ok(()),
             Ticket::TooMany => return Err(TOO_MANY.to_owned()),
-            Ticket::Wait { answer, .. } => answer,
+            Ticket::Wait { key, answer, .. } => (key, answer),
         };
         let progress_token = meta.get_progress_token();
         let deadline = tokio::time::Instant::now() + APPROVAL_WAIT;
         let mut ticks = 0.0;
         loop {
             if let Some(allowed) = *answer.borrow_and_update() {
-                return if allowed {
-                    Ok(())
-                } else {
-                    Err(DECLINED.to_owned())
+                return match (
+                    allowed,
+                    allowed && self.hub.claim_approval(capability, &key),
+                ) {
+                    (false, _) => Err(DECLINED.to_owned()),
+                    (true, true) => Ok(()),
+                    (true, false) => Err(ALREADY_USED.to_owned()),
                 };
             }
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -1273,7 +1516,19 @@ mod tests {
         assert_eq!(details[0], "To: a@example.com");
         assert_eq!(details[1], "Cc: bo@example.com");
         assert_eq!(details[2], "Subject: Plan");
-        assert!(details[3].ends_with("...") && details[3].chars().count() <= DETAIL_EXCERPT + 3);
+        assert!(details[3].ends_with("... (999 characters)"));
+        let mut html = send(&["a@example.com"], "<p>Hi &amp; <b>bye</b></p>");
+        html.html = Some(true);
+        let details = draft_details(&mail_draft(&html).unwrap());
+        assert_eq!(details[3], "HTML, 26 characters: Hi & bye");
+    }
+
+    #[test]
+    fn a_subject_stays_on_one_line() {
+        assert_eq!(
+            clean_subject(" Plan\nNext\tweek ").unwrap(),
+            "Plan Next week"
+        );
     }
 
     #[test]
@@ -1287,7 +1542,8 @@ mod tests {
     fn event(start_hour: u32, hours: i64, all_day: bool) -> CreateEventParams {
         let start = Utc
             .with_ymd_and_hms(2026, 11, 20, start_hour, 0, 0)
-            .unwrap();
+            .unwrap()
+            .fixed_offset();
         CreateEventParams {
             subject: "Review".to_owned(),
             start,
@@ -1318,6 +1574,78 @@ mod tests {
         let mut odd = event(9, 1, false);
         odd.show_as = Some("away".to_owned());
         assert!(new_event(&odd).is_err());
+    }
+
+    #[test]
+    fn an_all_day_event_keeps_the_written_dates() {
+        let mut params = event(0, 24, true);
+        params.start = DateTime::parse_from_rfc3339("2026-11-20T00:00:00+02:00").unwrap();
+        params.end = DateTime::parse_from_rfc3339("2026-11-21T00:00:00+02:00").unwrap();
+        let created = new_event(&params).unwrap();
+        assert_eq!(
+            created.start,
+            Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap()
+        );
+        assert_eq!(
+            when(created.start, created.end, true),
+            "When: 2026-11-20 (all day)"
+        );
+    }
+
+    #[test]
+    fn new_attendees_keep_optional_ones_and_rooms() {
+        let person = |address: &str, kind: &str| crate::source::EventPerson {
+            person: crate::source::MailPerson {
+                name: None,
+                address: address.to_owned(),
+            },
+            kind: Some(kind.to_owned()),
+            response: None,
+        };
+        let current = CalendarEntry {
+            event_id: "e".to_owned(),
+            subject: "Sync".to_owned(),
+            start: Utc::now(),
+            end: Utc::now(),
+            all_day: false,
+            location: None,
+            organizer: None,
+            attendees: vec![
+                person("Ada@example.com", "required"),
+                person("bo@example.com", "optional"),
+                person("room@example.com", "resource"),
+            ],
+            preview: String::new(),
+            body: None,
+            online_meeting: false,
+            join_url: None,
+            show_as: None,
+            my_response: None,
+            is_organizer: true,
+            cancelled: false,
+            series_master_id: None,
+            web_link: None,
+        };
+        let required = vec!["cy@example.com".to_owned()];
+        let kept: Vec<(String, String)> = kept_invitees(&required, &current)
+            .into_iter()
+            .map(|invitee| (invitee.address, invitee.kind))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("cy@example.com".to_owned(), "required".to_owned()),
+                ("bo@example.com".to_owned(), "optional".to_owned()),
+                ("room@example.com".to_owned(), "resource".to_owned()),
+            ]
+        );
+        assert_eq!(
+            attendee_changes(&required, &current),
+            (
+                vec!["cy@example.com".to_owned()],
+                vec!["ada@example.com".to_owned()]
+            )
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //!
 //! Only used by the MCP agent tools; the calendar view reads through the Teams middle tier.
 
-use chrono::{DateTime, NaiveDateTime, SecondsFormat, Utc};
+use chrono::{DateTime, Duration, NaiveDateTime, SecondsFormat, Utc};
 use serde_json::{Map, Value, json};
 use session::{GRAPH, Method, Request, Scope};
 
@@ -12,6 +12,7 @@ use crate::outlook_mail::{MailAddress, address, items, text};
 use crate::urls::segment;
 
 const SCOPE: &str = "Calendars.ReadWrite";
+const SETTINGS_SCOPE: &str = "MailboxSettings.Read";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,organizer,attendees,\
 bodyPreview,isOnlineMeeting,onlineMeeting,showAs,responseStatus,isOrganizer,isCancelled,\
 seriesMasterId,type,webLink";
@@ -52,6 +53,16 @@ pub struct CalendarEvent {
     pub web_link: Option<String>,
 }
 
+/// An attendee to set on an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EventInvitee {
+    pub address: String,
+    /// `required`, `optional` or `resource`.
+    pub kind: String,
+}
+
+/// All-day dates are midnight UTC of the day; `time_zone` (the mailbox's, Windows or IANA name)
+/// is the zone Outlook files them in. Timed events are always sent in UTC.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EventDraft {
     pub subject: String,
@@ -65,6 +76,7 @@ pub struct EventDraft {
     pub online_meeting: bool,
     pub show_as: Option<String>,
     pub reminder_minutes: Option<u32>,
+    pub time_zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -74,9 +86,12 @@ pub struct EventChanges {
     pub end: Option<DateTime<Utc>>,
     pub all_day: Option<bool>,
     pub location: Option<String>,
-    pub attendees: Option<Vec<String>>,
+    /// The complete new list; Graph replaces the old one.
+    pub attendees: Option<Vec<EventInvitee>>,
     pub body: Option<String>,
     pub show_as: Option<String>,
+    /// As in `EventDraft`. Start, end and all_day are sent together.
+    pub time_zone: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,6 +202,17 @@ impl Graph {
         Ok(())
     }
 
+    /// The mailbox time zone (`/me/mailboxSettings`), for all-day events.
+    pub async fn mailbox_time_zone(&self) -> Result<Option<String>> {
+        let body = self
+            .get(
+                &format!("{GRAPH}/v1.0/me/mailboxSettings/timeZone"),
+                &Scope::graph(SETTINGS_SCOPE),
+            )
+            .await?;
+        Ok(text(&body, "value").filter(|zone| !zone.trim().is_empty()))
+    }
+
     async fn send_prefer(&self, mut request: Request, prefer: &str) -> Result<Value> {
         request
             .headers
@@ -213,21 +239,26 @@ pub fn calendar_view_url(start: DateTime<Utc>, end: DateTime<Utc>, top: usize) -
     )
 }
 
-fn date_time(time: DateTime<Utc>, all_day: bool) -> Value {
-    let text = if all_day {
-        time.format("%Y-%m-%dT00:00:00").to_string()
+fn date_time(time: DateTime<Utc>, all_day: bool, time_zone: Option<&str>) -> Value {
+    if all_day {
+        json!({
+            "dateTime": time.format("%Y-%m-%dT00:00:00").to_string(),
+            "timeZone": time_zone.unwrap_or("UTC"),
+        })
     } else {
-        time.format("%Y-%m-%dT%H:%M:%S").to_string()
-    };
-    json!({ "dateTime": text, "timeZone": "UTC" })
+        json!({ "dateTime": time.format("%Y-%m-%dT%H:%M:%S").to_string(), "timeZone": "UTC" })
+    }
+}
+
+fn attendee(address: &str, kind: &str) -> Value {
+    json!({ "emailAddress": { "address": address }, "type": kind })
 }
 
 fn attendee_list(required: &[String], optional: &[String]) -> Vec<Value> {
-    let entry = |address: &String, kind: &str| json!({ "emailAddress": { "address": address }, "type": kind });
     required
         .iter()
-        .map(|address| entry(address, "required"))
-        .chain(optional.iter().map(|address| entry(address, "optional")))
+        .map(|address| attendee(address, "required"))
+        .chain(optional.iter().map(|address| attendee(address, "optional")))
         .collect()
 }
 
@@ -235,8 +266,8 @@ pub fn event_body(draft: &EventDraft) -> Value {
     let mut body = json!({
         "subject": draft.subject,
         "body": { "contentType": "Text", "content": draft.body },
-        "start": date_time(draft.start, draft.all_day),
-        "end": date_time(draft.end, draft.all_day),
+        "start": date_time(draft.start, draft.all_day, draft.time_zone.as_deref()),
+        "end": date_time(draft.end, draft.all_day, draft.time_zone.as_deref()),
         "isAllDay": draft.all_day,
         "attendees": attendee_list(&draft.attendees, &draft.optional_attendees),
     });
@@ -260,14 +291,15 @@ pub fn event_body(draft: &EventDraft) -> Value {
 pub fn changes_body(changes: &EventChanges) -> Value {
     let mut body = Map::new();
     let all_day = changes.all_day.unwrap_or(false);
+    let zone = changes.time_zone.as_deref();
     if let Some(subject) = &changes.subject {
         body.insert("subject".into(), json!(subject));
     }
     if let Some(start) = changes.start {
-        body.insert("start".into(), date_time(start, all_day));
+        body.insert("start".into(), date_time(start, all_day, zone));
     }
     if let Some(end) = changes.end {
-        body.insert("end".into(), date_time(end, all_day));
+        body.insert("end".into(), date_time(end, all_day, zone));
     }
     if let Some(all_day) = changes.all_day {
         body.insert("isAllDay".into(), json!(all_day));
@@ -276,7 +308,11 @@ pub fn changes_body(changes: &EventChanges) -> Value {
         body.insert("location".into(), json!({ "displayName": location }));
     }
     if let Some(attendees) = &changes.attendees {
-        body.insert("attendees".into(), json!(attendee_list(attendees, &[])));
+        let list: Vec<Value> = attendees
+            .iter()
+            .map(|invitee| attendee(&invitee.address, &invitee.kind))
+            .collect();
+        body.insert("attendees".into(), json!(list));
     }
     if let Some(text) = &changes.body {
         body.insert(
@@ -304,16 +340,33 @@ fn utc_time(value: &Value) -> Option<DateTime<Utc>> {
         .map(|time| time.and_utc())
 }
 
+/// An all-day event read in UTC starts at midnight of the mailbox zone, e.g. 23:00 the day
+/// before for UTC+1: the nearest midnight is its date.
+fn nearest_midnight(time: DateTime<Utc>) -> DateTime<Utc> {
+    (time + Duration::hours(12))
+        .date_naive()
+        .and_hms_opt(0, 0, 0)
+        .map_or(time, |midnight| midnight.and_utc())
+}
+
 pub fn parse_event(value: &Value) -> Option<CalendarEvent> {
+    let all_day = value
+        .get("isAllDay")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let day = |time: DateTime<Utc>| {
+        if all_day {
+            nearest_midnight(time)
+        } else {
+            time
+        }
+    };
     Some(CalendarEvent {
         id: text(value, "id")?,
         subject: text(value, "subject").unwrap_or_default(),
-        start: utc_time(value.get("start")?)?,
-        end: utc_time(value.get("end")?)?,
-        all_day: value
-            .get("isAllDay")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        start: day(utc_time(value.get("start")?)?),
+        end: day(utc_time(value.get("end")?)?),
+        all_day,
         location: value
             .pointer("/location/displayName")
             .and_then(Value::as_str)
@@ -445,6 +498,44 @@ mod tests {
         assert_eq!(body["onlineMeetingProvider"], "teamsForBusiness");
         assert_eq!(body["location"]["displayName"], "Room 4");
         assert!(body.get("showAs").is_none());
+    }
+
+    #[test]
+    fn all_day_dates_keep_their_day() {
+        let mut value = event();
+        value["isAllDay"] = json!(true);
+        value["start"]["dateTime"] = json!("2026-11-19T23:00:00.0000000");
+        value["end"]["dateTime"] = json!("2026-11-20T23:00:00.0000000");
+        let parsed = parse_event(&value).unwrap();
+        assert_eq!(
+            (parsed.start, parsed.end),
+            (
+                Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap(),
+                Utc.with_ymd_and_hms(2026, 11, 21, 0, 0, 0).unwrap()
+            )
+        );
+        value["start"]["dateTime"] = json!("2026-11-20T05:00:00.0000000");
+        assert_eq!(
+            parse_event(&value).unwrap().start,
+            Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap()
+        );
+        let day = Utc.with_ymd_and_hms(2026, 11, 20, 0, 0, 0).unwrap();
+        let body = changes_body(&EventChanges {
+            start: Some(day),
+            end: Some(day + chrono::Duration::days(1)),
+            all_day: Some(true),
+            attendees: Some(vec![EventInvitee {
+                address: "room@example.com".to_owned(),
+                kind: "resource".to_owned(),
+            }]),
+            time_zone: Some("W. Europe Standard Time".to_owned()),
+            ..EventChanges::default()
+        });
+        assert_eq!(
+            body["end"],
+            json!({"dateTime": "2026-11-21T00:00:00", "timeZone": "W. Europe Standard Time"})
+        );
+        assert_eq!(body["attendees"][0]["type"], "resource");
     }
 
     #[test]

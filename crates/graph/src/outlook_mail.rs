@@ -213,7 +213,12 @@ pub fn mail_list_url(query: &MailListQuery) -> String {
         None => {
             parts.push(format!("$orderby={}", segment("receivedDateTime desc")));
             if query.unread_only {
-                parts.push(format!("$filter={}", segment("isRead eq false")));
+                // Graph refuses a $filter that does not start with the $orderby property
+                // ("restriction or sort order is too complex").
+                parts.push(format!(
+                    "$filter={}",
+                    segment("receivedDateTime ge 1900-01-01T00:00:00Z and isRead eq false")
+                ));
             }
             if query.skip > 0 {
                 parts.push(format!("$skip={}", query.skip));
@@ -408,7 +413,9 @@ mod tests {
             )
         );
         assert!(plain.contains("$orderby=receivedDateTime%20desc"));
-        assert!(plain.contains("$filter=isRead%20eq%20false"));
+        assert!(plain.contains(
+            "$filter=receivedDateTime%20ge%201900-01-01T00%3A00%3A00Z%20and%20isRead%20eq%20false"
+        ));
         assert!(plain.contains("$skip=40"));
         let search = mail_list_url(&MailListQuery {
             folder: None,

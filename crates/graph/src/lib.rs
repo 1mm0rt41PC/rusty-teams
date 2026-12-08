@@ -20,7 +20,9 @@ mod writes;
 pub use client::{BATCH_SIZE, CHAT_PAGE_SIZE, Graph, MESSAGE_PAGE_SIZE};
 pub use cloud_files::{CloudFile, QuickSite};
 pub use error::{Error, Result};
-pub use events::{CalendarEvent, EventAttendee, EventChanges, EventDraft, EventReply};
+pub use events::{
+    CalendarEvent, EventAttendee, EventChanges, EventDraft, EventInvitee, EventReply,
+};
 pub use files::{
     DOWNLOAD_CHUNK_BYTES, DriveFolder, Recipient, SharedFile, UPLOAD_CHUNK_BYTES,
     UploadDestination, UploadedFile, chunk_range_at, chunk_ranges, download_ranges, etag_guid,

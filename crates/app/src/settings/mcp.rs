@@ -970,7 +970,7 @@ impl McpView {
             .child(caption("Email and calendar permissions"));
         if grants.is_empty() {
             return block.child(note_box(
-                "Agents ask in a notification each time: once, 10 minutes, 1 hour or always.",
+                "Agents ask in a notification each time: once, 10 minutes, 1 hour or always. A time window or always covers every connected agent.",
                 0.,
             ));
         }

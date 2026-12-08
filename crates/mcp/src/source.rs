@@ -218,7 +218,7 @@ pub struct MailContent {
     pub attachments: Vec<MailAttachmentInfo>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MailFilter {
     /// Folder id or well-known name. `None`: every folder.
     pub folder: Option<String>,
@@ -228,7 +228,7 @@ pub struct MailFilter {
     pub search: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MailDraft {
     pub to: Vec<String>,
     pub cc: Vec<String>,
@@ -278,7 +278,7 @@ pub struct CalendarEntry {
     pub web_link: Option<String>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct NewCalendarEvent {
     pub subject: String,
     pub start: DateTime<Utc>,
@@ -293,16 +293,25 @@ pub struct NewCalendarEvent {
     pub reminder_minutes: Option<u32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct CalendarEventChanges {
     pub subject: Option<String>,
     pub start: Option<DateTime<Utc>>,
     pub end: Option<DateTime<Utc>>,
     pub all_day: Option<bool>,
     pub location: Option<String>,
-    pub attendees: Option<Vec<String>>,
+    /// The complete new list, optional and resource attendees included.
+    pub attendees: Option<Vec<Invitee>>,
     pub body: Option<String>,
     pub show_as: Option<String>,
+}
+
+/// An attendee to set on an event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Invitee {
+    pub address: String,
+    /// `required`, `optional` or `resource`.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

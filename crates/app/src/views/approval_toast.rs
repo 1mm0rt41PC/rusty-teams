@@ -15,6 +15,8 @@ use crate::agent_api::{self, approvals};
 use crate::theme;
 
 pub const APPROVAL_TOAST: &str = "mcp/approval-toast";
+/// The agent name is what the caller claims, so a window is not tied to it.
+const WINDOW_NOTE: &str = "10 min, 1 hour and Always also let every other connected agent do this.";
 
 struct ApprovalToast;
 struct ApprovalSystemNote;
@@ -140,6 +142,13 @@ fn toast(request: ApprovalRequest) -> Notification {
                                     }
                                 }),
                         ),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(theme::text_muted())
+                        .whitespace_normal()
+                        .child(WINDOW_NOTE),
                 )
                 .into_any_element()
         });

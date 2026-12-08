@@ -1,9 +1,11 @@
 //! The user's yes for an agent to use their mailbox or calendar: once, for a while, or always.
 //!
 //! A tool call asks, the app shows the request, the user answers. A time window and "always"
-//! cover every later call of the same capability; "once" covers only the asked call. When the
-//! agent stopped waiting before the user answered "once", the next identical call within the
-//! request lifetime uses that answer.
+//! cover every later call of the same capability, from any agent connected with the token: the
+//! agent name is what the caller claims. "Once" covers exactly one call with exactly the asked
+//! content (the caller's fingerprint of the full payload): identical calls waiting together
+//! share the request, but only the first to claim the answer goes ahead, and a call retried
+//! after the agent stopped waiting can still claim it within the request lifetime.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -112,6 +114,8 @@ pub enum Ticket {
     /// The answer arrives as `Some(true)` (allowed) or `Some(false)` (declined).
     Wait {
         request_id: String,
+        /// Pass to `claim` once the answer is `Some(true)`.
+        key: String,
         answer: watch::Receiver<Option<bool>>,
     },
     TooMany,
@@ -136,13 +140,8 @@ pub struct Approvals {
     store: Arc<Store>,
 }
 
-fn request_key(capability: Capability, action: &str, details: &[String]) -> String {
-    let mut key = format!("{}\n{action}", capability.key());
-    for detail in details {
-        key.push('\n');
-        key.push_str(detail);
-    }
-    key
+fn request_key(capability: Capability, fingerprint: &str) -> String {
+    format!("{}\n{fingerprint}", capability.key())
 }
 
 fn parse_always(text: &str) -> BTreeSet<Capability> {
@@ -193,19 +192,21 @@ impl Approvals {
             .collect()
     }
 
-    /// Whether the call may go ahead now, or the ticket to wait on. Joins an identical open request.
+    /// Whether the call may go ahead now, or the ticket to wait on. Joins an open request with
+    /// the same fingerprint, which must cover everything the call would do.
     pub fn ask(
         &self,
         capability: Capability,
         agent: Option<String>,
         action: &str,
         details: Vec<String>,
+        fingerprint: &str,
         now: DateTime<Utc>,
     ) -> Ticket {
         if self.grant(capability, now).is_some() {
             return Ticket::Granted;
         }
-        let key = request_key(capability, action, &details);
+        let key = request_key(capability, fingerprint);
         let mut state = self.lock();
         expire(&mut state, now);
         if state.credits.remove(&key).is_some() {
@@ -214,6 +215,7 @@ impl Approvals {
         if let Some(open) = state.pending.iter().find(|pending| pending.key == key) {
             return Ticket::Wait {
                 request_id: open.request.id.clone(),
+                key,
                 answer: open.answer.subscribe(),
             };
         }
@@ -232,13 +234,25 @@ impl Approvals {
         let request_id = request.id.clone();
         state.pending.push(Pending {
             request,
-            key,
+            key: key.clone(),
             answer: sender,
         });
         Ticket::Wait {
             request_id,
+            key,
             answer: receiver,
         }
+    }
+
+    /// After an allowed answer: whether this caller may go ahead. A "once" is used up by the
+    /// first claim; a time window or "always" lets every caller through.
+    pub fn claim(&self, capability: Capability, key: &str, now: DateTime<Utc>) -> bool {
+        if self.grant(capability, now).is_some() {
+            return true;
+        }
+        let mut state = self.lock();
+        expire(&mut state, now);
+        state.credits.remove(key).is_some()
     }
 
     /// Applies the user's answer. False when the request is gone (answered or expired).
@@ -264,7 +278,7 @@ impl Approvals {
                 .store
                 .set_meta(ALWAYS_KEY, &serialize_always(&state.always));
         }
-        if choice == ApprovalChoice::Once && pending.answer.receiver_count() == 0 {
+        if choice == ApprovalChoice::Once {
             state.credits.insert(
                 pending.key.clone(),
                 now + Duration::minutes(REQUEST_LIFETIME_MINUTES),
@@ -314,35 +328,55 @@ fn expire(state: &mut State, now: DateTime<Utc>) {
 mod tests {
     use super::*;
 
+    const SEND: &str = "{\"to\":[\"bo@example.com\"],\"body\":\"Hi\"}";
+
     fn approvals() -> (Approvals, Arc<Store>) {
         let store = Arc::new(Store::open_in_memory().unwrap());
         (Approvals::new(store.clone()), store)
     }
 
-    fn ask(approvals: &Approvals, capability: Capability, now: DateTime<Utc>) -> Ticket {
+    fn ask_with(
+        approvals: &Approvals,
+        capability: Capability,
+        fingerprint: &str,
+        now: DateTime<Utc>,
+    ) -> Ticket {
         approvals.ask(
             capability,
             Some("claude".to_owned()),
             "Send an email",
             vec!["To: bo@example.com".to_owned()],
+            fingerprint,
             now,
         )
     }
 
-    fn wait(ticket: Ticket) -> (String, watch::Receiver<Option<bool>>) {
+    fn ask(approvals: &Approvals, capability: Capability, now: DateTime<Utc>) -> Ticket {
+        ask_with(approvals, capability, SEND, now)
+    }
+
+    fn wait(ticket: Ticket) -> (String, String, watch::Receiver<Option<bool>>) {
         match ticket {
-            Ticket::Wait { request_id, answer } => (request_id, answer),
+            Ticket::Wait {
+                request_id,
+                key,
+                answer,
+            } => (request_id, key, answer),
             _ => panic!("expected a request"),
         }
     }
 
     #[test]
-    fn once_allows_only_the_asked_call() {
+    fn once_allows_exactly_one_call() {
         let (approvals, _) = approvals();
         let now = Utc::now();
-        let (id, answer) = wait(ask(&approvals, Capability::MailSend, now));
+        let (id, key, answer) = wait(ask(&approvals, Capability::MailSend, now));
+        let (_, _, joined) = wait(ask(&approvals, Capability::MailSend, now));
         assert!(approvals.answer(&id, ApprovalChoice::Once, now));
         assert_eq!(*answer.borrow(), Some(true));
+        assert_eq!(*joined.borrow(), Some(true));
+        assert!(approvals.claim(Capability::MailSend, &key, now));
+        assert!(!approvals.claim(Capability::MailSend, &key, now));
         assert!(approvals.grant(Capability::MailSend, now).is_none());
         assert!(matches!(
             ask(&approvals, Capability::MailSend, now),
@@ -351,11 +385,28 @@ mod tests {
     }
 
     #[test]
+    fn a_different_payload_is_a_different_request() {
+        let (approvals, _) = approvals();
+        let now = Utc::now();
+        let (first, _, _keep) = wait(ask(&approvals, Capability::MailSend, now));
+        let (second, _, _) = wait(ask_with(
+            &approvals,
+            Capability::MailSend,
+            "{\"to\":[\"bo@example.com\"],\"body\":\"Hi, and more\"}",
+            now,
+        ));
+        assert_ne!(first, second);
+        assert_eq!(approvals.pending(now).len(), 2);
+    }
+
+    #[test]
     fn a_window_covers_later_calls_until_it_ends() {
         let (approvals, _) = approvals();
         let now = Utc::now();
-        let (id, _answer) = wait(ask(&approvals, Capability::MailRead, now));
+        let (id, key, _answer) = wait(ask(&approvals, Capability::MailRead, now));
         approvals.answer(&id, ApprovalChoice::TenMinutes, now);
+        assert!(approvals.claim(Capability::MailRead, &key, now));
+        assert!(approvals.claim(Capability::MailRead, &key, now));
         assert!(matches!(
             ask(&approvals, Capability::MailRead, now + Duration::minutes(9)),
             Ticket::Granted
@@ -378,7 +429,7 @@ mod tests {
     fn always_survives_a_restart_until_revoked() {
         let (approvals, store) = approvals();
         let now = Utc::now();
-        let (id, _answer) = wait(ask(&approvals, Capability::CalendarRead, now));
+        let (id, _, _answer) = wait(ask(&approvals, Capability::CalendarRead, now));
         approvals.answer(&id, ApprovalChoice::Always, now);
         let restarted = Approvals::new(store.clone());
         assert_eq!(
@@ -397,28 +448,19 @@ mod tests {
     fn deny_answers_false_and_grants_nothing() {
         let (approvals, _) = approvals();
         let now = Utc::now();
-        let (id, answer) = wait(ask(&approvals, Capability::MailSend, now));
+        let (id, key, answer) = wait(ask(&approvals, Capability::MailSend, now));
         assert!(approvals.answer(&id, ApprovalChoice::Deny, now));
         assert_eq!(*answer.borrow(), Some(false));
         assert!(approvals.grants(now).is_empty());
+        assert!(!approvals.claim(Capability::MailSend, &key, now));
         assert!(!approvals.answer(&id, ApprovalChoice::Once, now));
-    }
-
-    #[test]
-    fn an_identical_call_joins_the_open_request() {
-        let (approvals, _) = approvals();
-        let now = Utc::now();
-        let (first, _keep) = wait(ask(&approvals, Capability::MailSend, now));
-        let (second, _) = wait(ask(&approvals, Capability::MailSend, now));
-        assert_eq!(first, second);
-        assert_eq!(approvals.pending(now).len(), 1);
     }
 
     #[test]
     fn a_late_once_is_kept_for_the_retried_call() {
         let (approvals, _) = approvals();
         let now = Utc::now();
-        let (id, answer) = wait(ask(&approvals, Capability::MailSend, now));
+        let (id, _, answer) = wait(ask(&approvals, Capability::MailSend, now));
         drop(answer);
         approvals.answer(&id, ApprovalChoice::Once, now);
         assert!(matches!(
@@ -432,12 +474,16 @@ mod tests {
     }
 
     #[test]
-    fn unanswered_requests_expire() {
+    fn unanswered_requests_and_unused_answers_expire() {
         let (approvals, _) = approvals();
         let now = Utc::now();
-        let (_, answer) = wait(ask(&approvals, Capability::MailRead, now));
+        let (_, _, answer) = wait(ask(&approvals, Capability::MailRead, now));
         let later = now + Duration::minutes(REQUEST_LIFETIME_MINUTES + 1);
         assert!(approvals.pending(later).is_empty());
         assert!(answer.has_changed().is_err());
+        let (id, key, _answer) = wait(ask(&approvals, Capability::MailSend, later));
+        approvals.answer(&id, ApprovalChoice::Once, later);
+        let much_later = later + Duration::minutes(REQUEST_LIFETIME_MINUTES + 1);
+        assert!(!approvals.claim(Capability::MailSend, &key, much_later));
     }
 }

@@ -53,5 +53,6 @@ pub(super) fn seed_demo(hub: &mcp::AgentHub) {
             "Subject: Release notes for 0.7".to_owned(),
             "Hi Mara, the notes are ready for review. I added the calendar fixes and the new MCP tools...".to_owned(),
         ],
+        "demo",
     );
 }

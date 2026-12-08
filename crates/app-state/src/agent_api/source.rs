@@ -113,6 +113,18 @@ fn mail_content(message: graph::MailDetail) -> MailContent {
     }
 }
 
+/// The mailbox zone files an all-day event on the user's own dates; without it (the token
+/// may lack the mailbox settings scope) the dates are UTC dates.
+async fn all_day_zone(graph: &graph::Graph) -> Option<String> {
+    match graph.mailbox_time_zone().await {
+        Ok(zone) => zone,
+        Err(error) => {
+            log::debug!("agent api: mailbox time zone unavailable: {error}");
+            None
+        }
+    }
+}
+
 fn calendar_entry(event: graph::CalendarEvent) -> CalendarEntry {
     CalendarEntry {
         event_id: event.id,
@@ -460,6 +472,12 @@ impl TeamsSource for AppSource {
 
     fn create_event(&self, event: NewCalendarEvent) -> SourceFuture<'_, CalendarEntry> {
         Box::pin(async move {
+            let graph = self.mailbox(GUEST_ORG_NO_CALENDAR)?;
+            let time_zone = if event.all_day {
+                all_day_zone(graph).await
+            } else {
+                None
+            };
             let draft = graph::EventDraft {
                 subject: event.subject,
                 start: event.start,
@@ -472,12 +490,9 @@ impl TeamsSource for AppSource {
                 online_meeting: event.online_meeting,
                 show_as: event.show_as,
                 reminder_minutes: event.reminder_minutes,
+                time_zone,
             };
-            let created = self
-                .mailbox(GUEST_ORG_NO_CALENDAR)?
-                .create_calendar_event(&draft)
-                .await
-                .map_err(failed)?;
+            let created = graph.create_calendar_event(&draft).await.map_err(failed)?;
             Ok(calendar_entry(created))
         })
     }
@@ -488,18 +503,32 @@ impl TeamsSource for AppSource {
         changes: CalendarEventChanges,
     ) -> SourceFuture<'a, CalendarEntry> {
         Box::pin(async move {
+            let graph = self.mailbox(GUEST_ORG_NO_CALENDAR)?;
+            let time_zone = if changes.all_day == Some(true) {
+                all_day_zone(graph).await
+            } else {
+                None
+            };
             let changes = graph::EventChanges {
                 subject: changes.subject,
                 start: changes.start,
                 end: changes.end,
                 all_day: changes.all_day,
                 location: changes.location,
-                attendees: changes.attendees,
+                attendees: changes.attendees.map(|attendees| {
+                    attendees
+                        .into_iter()
+                        .map(|invitee| graph::EventInvitee {
+                            address: invitee.address,
+                            kind: invitee.kind,
+                        })
+                        .collect()
+                }),
                 body: changes.body,
                 show_as: changes.show_as,
+                time_zone,
             };
-            let updated = self
-                .mailbox(GUEST_ORG_NO_CALENDAR)?
+            let updated = graph
                 .update_calendar_event(event_id, &changes)
                 .await
                 .map_err(failed)?;
