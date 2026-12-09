@@ -877,7 +877,7 @@ impl McpView {
             Hsla,
             bool,
             fn(&mut AgentPolicy),
-        ); 5] = [
+        ); 6] = [
             (
                 "mcp-write",
                 "Write messages and reactions",
@@ -933,6 +933,18 @@ impl McpView {
                 theme::amber(),
                 policy.transcripts,
                 |policy| policy.transcripts = !policy.transcripts,
+            ),
+            (
+                "mcp-mail",
+                "Mail",
+                if policy.review {
+                    "Read, search, file and send Outlook mail. Sending is not reviewed - it goes out as you"
+                } else {
+                    "Read, search, file and send Outlook mail right away, as you"
+                },
+                theme::amber(),
+                policy.mail,
+                |policy| policy.mail = !policy.mail,
             ),
         ];
         v_flex()
