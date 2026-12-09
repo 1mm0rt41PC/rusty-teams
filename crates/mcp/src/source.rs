@@ -228,6 +228,17 @@ pub struct MailFilter {
     pub search: Option<String>,
 }
 
+/// What became of an email the user allowed to go out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailSent {
+    Sent,
+    /// The account cannot send from Rusty Teams: the email waits in Outlook Drafts.
+    Draft {
+        message_id: String,
+        web_link: Option<String>,
+    },
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct MailDraft {
     pub to: Vec<String>,
@@ -392,7 +403,7 @@ pub trait TeamsSource: Send + Sync + 'static {
         Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }
 
-    fn send_mail(&self, _draft: MailDraft) -> SourceFuture<'_, ()> {
+    fn send_mail(&self, _draft: MailDraft) -> SourceFuture<'_, MailSent> {
         Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }
 
@@ -401,7 +412,7 @@ pub trait TeamsSource: Send + Sync + 'static {
         _message_id: &'a str,
         _comment: &'a str,
         _reply_all: bool,
-    ) -> SourceFuture<'a, ()> {
+    ) -> SourceFuture<'a, MailSent> {
         Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }
 

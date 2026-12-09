@@ -28,8 +28,9 @@ pub use source::{
     BusySlot, CalendarEntry, CalendarEventChanges, CreatedMeeting, EncodedImage, EventPerson,
     EventResponse, FileInfo, ForwardedInfo, ImageInfo, ImageKind, Invitee, LinkInfo,
     MailAttachmentInfo, MailContent, MailDraft, MailFilter, MailFolderInfo, MailItem, MailPerson,
-    Meeting, MeetingDraft, MentionInfo, MessageExtras, NewCalendarEvent, PersonAvailability,
-    QuoteInfo, ReactionInfo, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
+    MailSent, Meeting, MeetingDraft, MentionInfo, MessageExtras, NewCalendarEvent,
+    PersonAvailability, QuoteInfo, ReactionInfo, SourceError, SourceFuture, TeamsSource,
+    Transcript, TranscriptTurn,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]

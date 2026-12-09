@@ -40,6 +40,7 @@ pub use outgoing::{
 };
 pub use outlook_mail::{
     MailAddress, MailAttachment, MailDetail, MailFolder, MailListQuery, MailSummary, NewMail,
+    SavedDraft,
 };
 pub use page::Page;
 pub use profile::{OrgPerson, ProfileDetails, UserProfile};
