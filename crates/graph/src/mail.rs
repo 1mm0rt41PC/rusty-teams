@@ -1,34 +1,116 @@
-//! Sending mail through the Outlook REST API (`outlook.office.com/api/v2.0`).
+//! Mail through the Outlook REST API (`outlook.office.com/api/v2.0`).
 //!
-//! The Teams web client is pre-consented to `Mail.Send` on the
-//! `outlook.office.com` resource. It is *not* granted `Mail.Send` on Graph
-//! (Graph only grants `Mail.ReadWrite`; see `mailbox.rs`), so Graph's
-//! `/me/sendMail` is out. The access token the page already holds for the
-//! `outlook.office.com` audience sends mail against the Outlook REST endpoint
-//! instead: no Graph `Mail.Send`, no separate app registration, no OWA tab.
+//! The Teams web client is pre-consented, on the `outlook.office.com`
+//! resource, to `Mail.Send` and `Mail.ReadWrite` (confirmed live with the
+//! `outlook_token_probe`). It is *not* granted `Mail.Send`/`Mail.ReadWrite` on
+//! Graph (see `mailbox.rs`), so these calls go to the Outlook REST endpoint,
+//! not Graph: no extra consent, no app registration, no OWA tab.
 //!
 //! `outlook.office.com` matches the `office.com` domain rule in
 //! `session::trusted_url::MICROSOFT_HOSTS`, so the native transport sends it.
+//! Every method answers a small snake_case JSON shape ready for an agent to
+//! read; the raw Outlook v2.0 JSON (PascalCase) is reshaped by the pure
+//! helpers below.
 
 use serde_json::{Value, json};
 use session::{Method, Scope};
 
 use crate::client::Graph;
 use crate::error::Result;
+use crate::urls::segment;
 
 const OUTLOOK: &str = "https://outlook.office.com";
-const SENDMAIL_URL: &str = "https://outlook.office.com/api/v2.0/me/sendmail";
+const API: &str = "https://outlook.office.com/api/v2.0";
+/// Read, list, search and move all ride on this one delegated scope.
+const READ_WRITE: &str = "Mail.ReadWrite";
+/// Fields pulled for a listing or search row (no body: keep answers small).
+const SUMMARY_SELECT: &str =
+    "Id,Subject,From,ToRecipients,ReceivedDateTime,IsRead,HasAttachments,BodyPreview,WebLink";
 
 impl Graph {
-    /// Sends a plain-text mail from the signed-in mailbox via the Outlook REST
-    /// API, saving it to Sent Items. `to` are SMTP addresses. The server
-    /// answers `202 Accepted`; a non-2xx status is returned as an error.
+    fn mail_scope(name: &'static str) -> Scope {
+        Scope::new(OUTLOOK, name)
+    }
+
+    async fn outlook_get(&self, url: &str) -> Result<Value> {
+        Ok(self
+            .session()
+            .request(Method::Get, url, &Self::mail_scope(READ_WRITE), None)
+            .await?
+            .body)
+    }
+
+    /// The mailbox's top-level mail folders (Inbox, Archive, custom folders, …)
+    /// with their ids, so an agent can file a message in the right place.
+    pub async fn mail_folders(&self) -> Result<Value> {
+        let url = format!(
+            "{API}/me/mailfolders?$top=100&$select=Id,DisplayName,TotalItemCount,UnreadItemCount"
+        );
+        let body = self.outlook_get(&url).await?;
+        Ok(json!({ "folders": reshape_folders(&body) }))
+    }
+
+    /// Newest-first message rows of one folder (a well-known name such as
+    /// `inbox`/`archive`/`sentitems`, or a folder id from [`Graph::mail_folders`]).
+    /// Summary only — no body; use [`Graph::get_mail`] for the full message.
+    pub async fn list_mail(&self, folder: &str, top: u32) -> Result<Value> {
+        let url = format!(
+            "{API}/me/mailfolders/{}/messages?$top={}&$select={SUMMARY_SELECT}\
+             &$orderby=ReceivedDateTime%20desc",
+            segment(folder),
+            top.clamp(1, 50),
+        );
+        let body = self.outlook_get(&url).await?;
+        Ok(json!({ "folder": folder, "messages": reshape_messages(&body) }))
+    }
+
+    /// Full-text search across the mailbox (every word a prefix). Summary rows.
+    pub async fn search_mail(&self, query: &str, top: u32) -> Result<Value> {
+        // $search cannot combine with $orderby; relevance order is the default.
+        let url = format!(
+            "{API}/me/messages?$top={}&$select={SUMMARY_SELECT}&$search={}",
+            top.clamp(1, 50),
+            segment(&format!("\"{query}\"")),
+        );
+        let body = self.outlook_get(&url).await?;
+        Ok(json!({ "query": query, "messages": reshape_messages(&body) }))
+    }
+
+    /// One message in full, including its body text, by id.
+    pub async fn get_mail(&self, id: &str) -> Result<Value> {
+        let url = format!(
+            "{API}/me/messages/{}?$select={SUMMARY_SELECT},Body,ParentFolderId",
+            segment(id),
+        );
+        let body = self.outlook_get(&url).await?;
+        Ok(reshape_message(&body, true))
+    }
+
+    /// Moves a message to another folder (well-known name or folder id). The
+    /// move mints a new id, which is returned as `id`.
+    pub async fn move_mail(&self, id: &str, destination: &str) -> Result<Value> {
+        let moved = self
+            .session()
+            .request(
+                Method::Post,
+                &format!("{API}/me/messages/{}/move", segment(id)),
+                &Self::mail_scope(READ_WRITE),
+                Some(json!({ "DestinationId": destination })),
+            )
+            .await?
+            .body;
+        let new_id = moved.get("Id").and_then(Value::as_str).unwrap_or(id);
+        Ok(json!({ "id": new_id, "destination": destination }))
+    }
+
+    /// Sends a plain-text mail from the signed-in mailbox, saved to Sent Items.
+    /// `to` are SMTP addresses. `202 Accepted`; a non-2xx is returned as error.
     pub async fn send_mail(&self, to: &[String], subject: &str, body: &str) -> Result<()> {
         self.session()
             .request(
                 Method::Post,
-                SENDMAIL_URL,
-                &Scope::new(OUTLOOK, "Mail.Send"),
+                &format!("{API}/me/sendmail"),
+                &Self::mail_scope("Mail.Send"),
                 Some(sendmail_body(to, subject, body)),
             )
             .await?;
@@ -52,12 +134,79 @@ pub fn sendmail_body(to: &[String], subject: &str, body: &str) -> Value {
     })
 }
 
+fn reshape_folders(body: &Value) -> Vec<Value> {
+    items(body)
+        .iter()
+        .map(|folder| {
+            json!({
+                "id": folder.get("Id").and_then(Value::as_str),
+                "name": folder.get("DisplayName").and_then(Value::as_str),
+                "total": folder.get("TotalItemCount").and_then(Value::as_i64),
+                "unread": folder.get("UnreadItemCount").and_then(Value::as_i64),
+            })
+        })
+        .collect()
+}
+
+fn reshape_messages(body: &Value) -> Vec<Value> {
+    items(body)
+        .iter()
+        .map(|message| reshape_message(message, false))
+        .collect()
+}
+
+/// One message as a snake_case row; with `with_body` it also carries the text.
+fn reshape_message(message: &Value, with_body: bool) -> Value {
+    let mut row = json!({
+        "id": message.get("Id").and_then(Value::as_str),
+        "subject": message.get("Subject").and_then(Value::as_str),
+        "from": address_of(message.get("From")),
+        "to": recipients_of(message.get("ToRecipients")),
+        "received": message.get("ReceivedDateTime").and_then(Value::as_str),
+        "is_read": message.get("IsRead").and_then(Value::as_bool),
+        "has_attachments": message.get("HasAttachments").and_then(Value::as_bool),
+        "preview": message.get("BodyPreview").and_then(Value::as_str),
+        "web_link": message.get("WebLink").and_then(Value::as_str),
+    });
+    if with_body {
+        row["folder_id"] = json!(message.get("ParentFolderId").and_then(Value::as_str));
+        if let Some(body) = message.get("Body") {
+            row["body"] = json!(body.get("Content").and_then(Value::as_str));
+            row["body_type"] = json!(body.get("ContentType").and_then(Value::as_str));
+        }
+    }
+    row
+}
+
+fn items(body: &Value) -> &[Value] {
+    body.get("value")
+        .and_then(Value::as_array)
+        .map_or(&[], |v| v)
+}
+
+/// `"Name <address>"`, or just the address, from an Outlook `From`/recipient.
+fn address_of(recipient: Option<&Value>) -> Option<String> {
+    let email = recipient?.get("EmailAddress")?;
+    let address = email.get("Address").and_then(Value::as_str)?;
+    match email.get("Name").and_then(Value::as_str) {
+        Some(name) if !name.is_empty() && name != address => Some(format!("{name} <{address}>")),
+        _ => Some(address.to_owned()),
+    }
+}
+
+fn recipients_of(recipients: Option<&Value>) -> Vec<String> {
+    recipients
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(|r| address_of(Some(r))).collect())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn body_has_outlook_rest_v2_shape() {
+    fn sendmail_body_has_outlook_rest_v2_shape() {
         let body = sendmail_body(&["a@b.com".to_owned(), "c@d.com".to_owned()], "Hi", "Yo");
         assert_eq!(body["Message"]["Subject"], "Hi");
         assert_eq!(body["Message"]["Body"]["ContentType"], "Text");
@@ -67,5 +216,47 @@ mod tests {
         assert_eq!(recipients.len(), 2);
         assert_eq!(recipients[0]["EmailAddress"]["Address"], "a@b.com");
         assert_eq!(recipients[1]["EmailAddress"]["Address"], "c@d.com");
+    }
+
+    #[test]
+    fn folders_are_reshaped_to_snake_case() {
+        let body = json!({ "value": [
+            { "Id": "AAA", "DisplayName": "Inbox", "TotalItemCount": 12, "UnreadItemCount": 3 },
+        ]});
+        let folders = reshape_folders(&body);
+        assert_eq!(folders[0]["id"], "AAA");
+        assert_eq!(folders[0]["name"], "Inbox");
+        assert_eq!(folders[0]["total"], 12);
+        assert_eq!(folders[0]["unread"], 3);
+    }
+
+    #[test]
+    fn a_summary_row_drops_the_body_but_a_full_message_keeps_it() {
+        let message = json!({
+            "Id": "M1",
+            "Subject": "Lunch",
+            "From": { "EmailAddress": { "Name": "Ada", "Address": "ada@x.com" } },
+            "ToRecipients": [ { "EmailAddress": { "Name": "", "Address": "me@x.com" } } ],
+            "ReceivedDateTime": "2026-12-09T10:00:00Z",
+            "IsRead": false,
+            "HasAttachments": true,
+            "BodyPreview": "see you",
+            "WebLink": "https://outlook/owa/M1",
+            "ParentFolderId": "F1",
+            "Body": { "ContentType": "Text", "Content": "see you at noon" },
+        });
+
+        let summary = reshape_message(&message, false);
+        assert_eq!(summary["id"], "M1");
+        assert_eq!(summary["from"], "Ada <ada@x.com>");
+        assert_eq!(summary["to"][0], "me@x.com");
+        assert_eq!(summary["is_read"], false);
+        assert_eq!(summary["has_attachments"], true);
+        assert!(summary.get("body").is_none());
+
+        let full = reshape_message(&message, true);
+        assert_eq!(full["body"], "see you at noon");
+        assert_eq!(full["body_type"], "Text");
+        assert_eq!(full["folder_id"], "F1");
     }
 }

@@ -38,6 +38,7 @@ pub struct AgentPolicy {
     pub calendar: bool,
     pub transcripts: bool,
     pub meetings: bool,
+    pub mail: bool,
 }
 
 impl Default for AgentPolicy {
@@ -52,6 +53,7 @@ impl Default for AgentPolicy {
             calendar: false,
             transcripts: false,
             meetings: false,
+            mail: false,
         }
     }
 }
@@ -74,6 +76,12 @@ impl AgentPolicy {
 
     pub fn can_organize_meetings(&self) -> bool {
         self.enabled && self.meetings
+    }
+
+    /// Mail (read, search, move, send) is a whole-mailbox surface, so it is off
+    /// unless explicitly enabled, independent of the per-conversation access.
+    pub fn can_mail(&self) -> bool {
+        self.enabled && self.mail
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {

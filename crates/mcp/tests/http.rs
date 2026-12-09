@@ -434,7 +434,7 @@ async fn raw_status(addr: std::net::SocketAddr, host: &str, authorization: Optio
 }
 
 #[tokio::test]
-async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
+async fn lists_all_twenty_tools_and_marks_reads_read_only() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
     let tools = client.list_all_tools().await.unwrap();
@@ -450,6 +450,8 @@ async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
             "add_reaction",
             "create_meeting",
             "schedule_wakeup",
+            "move_mail",
+            "send_mail",
         ]
         .contains(&tool.name.as_ref());
         assert_eq!(read_only == Some(true), !writes, "{}", tool.name);
@@ -466,14 +468,20 @@ async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
             "create_meeting",
             "find_availability",
             "get_image",
+            "get_mail",
             "get_transcript",
             "list_channels",
             "list_chats",
+            "list_mail",
+            "list_mail_folders",
             "list_meetings",
+            "move_mail",
             "read_messages",
             "recent_messages",
             "schedule_wakeup",
+            "search_mail",
             "search_messages",
+            "send_mail",
             "wait_for_event",
             "write_message"
         ]

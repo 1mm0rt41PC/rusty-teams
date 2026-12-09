@@ -211,4 +211,30 @@ pub trait TeamsSource: Send + Sync + 'static {
     fn create_meeting(&self, _draft: MeetingDraft) -> SourceFuture<'_, CreatedMeeting> {
         Box::pin(async { Err(SourceError::Unsupported("create_meeting")) })
     }
+
+    /// Mail runs on the Outlook REST API with the in-page token; the app layer
+    /// builds the Outlook `Graph` and answers an already-shaped JSON value.
+    fn mail_folders(&self) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn list_mail(&self, _folder: String, _top: u32) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn search_mail(&self, _query: String, _top: u32) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn get_mail(&self, _id: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn move_mail(&self, _id: String, _destination: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn send_mail(&self, _to: Vec<String>, _subject: String, _body: String) -> SourceFuture<'_, ()> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
 }

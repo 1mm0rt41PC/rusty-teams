@@ -65,6 +65,9 @@ const CALENDAR_DISABLED: &str =
     "calendar access is turned off (enable it in rusty-teams Settings > MCP)";
 const TRANSCRIPTS_DISABLED: &str =
     "meeting transcripts are turned off (enable them in rusty-teams Settings > MCP)";
+const MAIL_DISABLED: &str = "mail is turned off (enable it in rusty-teams Settings > MCP)";
+/// Keep listings small: the agent pages with folders/search rather than bulk-read.
+const DEFAULT_MAIL_ROWS: u32 = 15;
 
 #[derive(Clone)]
 pub struct TeamsTools {
@@ -226,6 +229,46 @@ pub struct ListMeetingsParams {
 pub struct GetTranscriptParams {
     /// Meeting chat id as returned by list_meetings (meeting_chat_id).
     pub meeting_chat_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListMailParams {
+    /// Folder to read: a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id from list_mail_folders. Default inbox.
+    pub folder: Option<String>,
+    /// How many newest messages to return. Default 15, max 50.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchMailParams {
+    /// Words to search for across the whole mailbox. Every word is a prefix match.
+    pub query: String,
+    /// How many results to return. Default 15, max 50.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMailParams {
+    /// Message id from list_mail or search_mail.
+    pub message_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MoveMailParams {
+    /// Message id from list_mail or search_mail. The move mints a new id, returned as "id".
+    pub message_id: String,
+    /// Destination folder: a well-known name or a folder id from list_mail_folders.
+    pub destination: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendMailParams {
+    /// Recipient SMTP addresses.
+    pub to: Vec<String>,
+    /// The subject line.
+    pub subject: String,
+    /// The plain-text body.
+    pub body: String,
 }
 
 #[derive(Serialize)]
@@ -1082,6 +1125,125 @@ impl TeamsTools {
         }
     }
 
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List the mailbox's top-level mail folders with their ids, total and unread counts (Inbox, Archive, custom folders, …). Use a folder id with list_mail or move_mail to file a message in the right place. Needs the mail permission."
+    )]
+    async fn list_mail_folders(&self) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folders = self.source.mail_folders().await.map_err(failure)?;
+        Ok(render(folders))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List the newest messages of one mail folder, newest first. Each row has id, subject, from, to, received (RFC 3339), is_read, has_attachments, preview and web_link - no body. Use get_mail for the full text. folder is a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id from list_mail_folders; default inbox. Needs the mail permission."
+    )]
+    async fn list_mail(
+        &self,
+        Parameters(params): Parameters<ListMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folder = params.folder.unwrap_or_else(|| "inbox".to_owned());
+        ensure_short(&[("folder", &folder)])?;
+        let rows = self
+            .source
+            .list_mail(folder, params.limit.unwrap_or(DEFAULT_MAIL_ROWS))
+            .await
+            .map_err(failure)?;
+        Ok(render(rows))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "Full-text search across the whole mailbox, every word a prefix match. Returns the same summary rows as list_mail (id, subject, from, to, received, is_read, has_attachments, preview, web_link), no body. Needs the mail permission."
+    )]
+    async fn search_mail(
+        &self,
+        Parameters(params): Parameters<SearchMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("query", &params.query)])?;
+        if params.query.trim().is_empty() {
+            return Err("query is empty".to_owned());
+        }
+        let rows = self
+            .source
+            .search_mail(params.query, params.limit.unwrap_or(DEFAULT_MAIL_ROWS))
+            .await
+            .map_err(failure)?;
+        Ok(render(rows))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "Read one message in full by its id (from list_mail or search_mail): the summary fields plus body (readable text) and folder_id. Needs the mail permission."
+    )]
+    async fn get_mail(
+        &self,
+        Parameters(params): Parameters<GetMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("message_id", &params.message_id)])?;
+        let message = self
+            .source
+            .get_mail(params.message_id)
+            .await
+            .map_err(failure)?;
+        Ok(render(message))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Move a message to another folder, to file it. message_id is from list_mail or search_mail; destination is a well-known name (archive, deleteditems, …) or a folder id from list_mail_folders. The move mints a new id, returned as \"id\". Needs the mail permission."
+    )]
+    async fn move_mail(
+        &self,
+        Parameters(params): Parameters<MoveMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[
+            ("message_id", &params.message_id),
+            ("destination", &params.destination),
+        ])?;
+        let moved = self
+            .source
+            .move_mail(params.message_id, params.destination)
+            .await
+            .map_err(failure)?;
+        Ok(render(moved))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject and body. This sends immediately, so confirm with the user first. Needs the mail permission."
+    )]
+    async fn send_mail(
+        &self,
+        Parameters(params): Parameters<SendMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let recipients = clean_recipients(&params.to)?;
+        ensure_short(&[("subject", &params.subject)])?;
+        self.source
+            .send_mail(recipients, params.subject, params.body)
+            .await
+            .map_err(failure)?;
+        Ok(render(json!({ "state": "sent" })))
+    }
+
     fn store(&self) -> Result<Arc<Store>, String> {
         self.source.store().map_err(failure)
     }
@@ -1207,6 +1369,31 @@ fn ensure_short(arguments: &[(&str, &str)]) -> Result<(), String> {
         )),
         None => Ok(()),
     }
+}
+
+/// Trim, drop empties, require an '@', dedup and cap the recipient list.
+fn clean_recipients(addresses: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut recipients = Vec::new();
+    for address in addresses {
+        let address = address.trim();
+        if address.is_empty() {
+            continue;
+        }
+        if !address.contains('@') || address.chars().count() > MAX_ARGUMENT_CHARACTERS {
+            return Err(format!("not a valid email address: {address}"));
+        }
+        if seen.insert(address.to_owned()) {
+            recipients.push(address.to_owned());
+        }
+    }
+    if recipients.is_empty() {
+        return Err("to has no valid address".to_owned());
+    }
+    if recipients.len() > 20 {
+        return Err("too many recipients (max 20)".to_owned());
+    }
+    Ok(recipients)
 }
 
 fn name_matches(display_name: &str, name: &str) -> bool {

@@ -16,6 +16,7 @@ use crate::backend::Engine;
 
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
 const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
+const GUEST_ORG_NO_MAIL: &str = "mail is not available while a guest org is open";
 
 pub struct AppSource {
     store: Arc<Store>,
@@ -45,6 +46,16 @@ impl AppSource {
             return Err(SourceError::Failed(GUEST_ORG_NO_CALENDAR.to_owned()));
         }
         Ok(Calendar::new(session))
+    }
+
+    /// The Outlook mailbox of the open org, reached with the in-page token. A
+    /// guest has no mailbox in the host org, so a guest org has none.
+    fn mail_graph(&self) -> Result<graph::Graph, SourceError> {
+        let session = self.engine()?.remote().session();
+        if session.tenant().is_some() {
+            return Err(SourceError::Failed(GUEST_ORG_NO_MAIL.to_owned()));
+        }
+        Ok(graph::Graph::new(session.clone()))
     }
 }
 
@@ -254,6 +265,60 @@ impl TeamsSource for AppSource {
                     })
                     .collect(),
             })
+        })
+    }
+
+    fn mail_folders(&self) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .mail_folders()
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn list_mail(&self, folder: String, top: u32) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .list_mail(&folder, top)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn search_mail(&self, query: String, top: u32) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .search_mail(&query, top)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn get_mail(&self, id: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .get_mail(&id)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn move_mail(&self, id: String, destination: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .move_mail(&id, &destination)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn send_mail(&self, to: Vec<String>, subject: String, body: String) -> SourceFuture<'_, ()> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .send_mail(&to, &subject, &body)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
         })
     }
 }
