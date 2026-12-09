@@ -23,3 +23,27 @@ pub enum Error {
     #[error("download failed: {0}")]
     Download(String),
 }
+
+impl Error {
+    /// The signed-in web app holds no token with this permission: signing in again does not
+    /// change it, the app's own permissions decide.
+    pub fn is_not_granted(&self) -> bool {
+        matches!(self, Error::Session(session::Error::LoginRequired(detail)) if detail.contains("is not granted"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn a_missing_permission_is_told_apart_from_a_sign_in() {
+        let missing = Error::Session(session::Error::LoginRequired(
+            "the Teams web app is not granted https://graph.microsoft.com/Mail.Send".into(),
+        ));
+        assert!(missing.is_not_granted());
+        assert!(
+            !Error::Session(session::Error::LoginRequired("signed out".into())).is_not_granted()
+        );
+    }
+}

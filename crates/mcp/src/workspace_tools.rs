@@ -15,7 +15,7 @@ use crate::approvals::{Capability, REQUEST_LIFETIME_MINUTES, Ticket};
 use crate::meetings::valid_email;
 use crate::source::{
     CalendarEntry, CalendarEventChanges, EventResponse, Invitee, MailContent, MailDraft,
-    MailFilter, MailItem, NewCalendarEvent,
+    MailFilter, MailItem, MailSent, NewCalendarEvent,
 };
 use crate::tools::{
     CALENDAR_DISABLED, PROGRESS_INTERVAL, TeamsTools, ensure_short, failure, render,
@@ -296,6 +296,25 @@ fn body_detail(body: &str, html: bool) -> String {
         format!("{shown} ({characters} characters)")
     } else {
         shown
+    }
+}
+
+/// Graph refuses sending to the Teams sign-in on tenants seen so far (no `Mail.Send`); signing
+/// in again does not change that, so the agent is told where the email went instead.
+const SAVED_AS_DRAFT: &str = "Rusty Teams cannot send email for this account: the Teams sign-in it uses has no Mail.Send permission, and signing in again does not add it. The email was saved in the Outlook Drafts folder instead; tell the user to open web_link (or Outlook > Drafts) and send it from there.";
+
+fn sent_result(sent: MailSent) -> String {
+    match sent {
+        MailSent::Sent => render(json!({ "state": "sent" })),
+        MailSent::Draft {
+            message_id,
+            web_link,
+        } => render(json!({
+            "state": "draft",
+            "message_id": message_id,
+            "web_link": web_link,
+            "note": SAVED_AS_DRAFT,
+        })),
     }
 }
 
@@ -839,7 +858,7 @@ impl TeamsTools {
             destructive_hint = false,
             open_world_hint = true
         ),
-        description = "Send a new email from the user's Outlook mailbox: to, cc, bcc, subject, body (plain text, or HTML with html true). It is saved in Sent Items. The user approves sending in the app and sees the recipients, subject and the start of the text; the call waits for the answer. Returns state sent. Write only what the user would send themselves."
+        description = "Send a new email from the user's Outlook mailbox: to, cc, bcc, subject, body (plain text, or HTML with html true). It is saved in Sent Items. The user approves sending in the app and sees the recipients, subject and the start of the text; the call waits for the answer. Returns state sent, or state draft with message_id, web_link and a note when the account cannot send from Rusty Teams: the email then waits in Outlook Drafts for the user to send. Write only what the user would send themselves."
     )]
     async fn send_email(
         &self,
@@ -868,8 +887,8 @@ impl TeamsTools {
             &client,
         )
         .await?;
-        self.source.send_mail(draft).await.map_err(failure)?;
-        Ok(render(json!({ "state": "sent" })))
+        let sent = self.source.send_mail(draft).await.map_err(failure)?;
+        Ok(sent_result(sent))
     }
 
     #[tool(
@@ -878,7 +897,7 @@ impl TeamsTools {
             destructive_hint = false,
             open_world_hint = true
         ),
-        description = "Reply to an email: body (plain text) goes above the quoted original, to the sender or with reply_all to everyone. The user approves sending in the app and sees whom it answers and the start of the text; the call waits for the answer. Returns state sent."
+        description = "Reply to an email: body (plain text) goes above the quoted original, to the sender or with reply_all to everyone. The user approves sending in the app and sees whom it answers and the start of the text; the call waits for the answer. Returns state sent, or state draft with message_id, web_link and a note when the account cannot send from Rusty Teams: the reply then waits in Outlook Drafts for the user to send."
     )]
     async fn reply_email(
         &self,
@@ -949,11 +968,12 @@ impl TeamsTools {
             &client,
         )
         .await?;
-        self.source
+        let sent = self
+            .source
             .reply_mail(&params.message_id, body, reply_all)
             .await
             .map_err(failure)?;
-        Ok(render(json!({ "state": "sent" })))
+        Ok(sent_result(sent))
     }
 
     #[tool(
@@ -1646,6 +1666,20 @@ mod tests {
                 vec!["ada@example.com".to_owned()]
             )
         );
+    }
+
+    #[test]
+    fn a_draft_tells_the_agent_where_the_email_went() {
+        let sent: serde_json::Value = serde_json::from_str(&sent_result(MailSent::Sent)).unwrap();
+        assert_eq!(sent, json!({ "state": "sent" }));
+        let draft: serde_json::Value = serde_json::from_str(&sent_result(MailSent::Draft {
+            message_id: "AAMkDraft=".to_owned(),
+            web_link: Some("https://outlook.office365.com/owa/?ItemID=x".to_owned()),
+        }))
+        .unwrap();
+        assert_eq!(draft["state"], "draft");
+        assert_eq!(draft["message_id"], "AAMkDraft=");
+        assert!(draft["note"].as_str().unwrap().contains("Mail.Send"));
     }
 
     #[test]

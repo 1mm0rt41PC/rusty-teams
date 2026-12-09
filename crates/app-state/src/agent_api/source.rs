@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use mcp::{
     BusySlot, CalendarEntry, CalendarEventChanges, CreatedMeeting, EncodedImage, EventPerson,
     EventResponse, MailAttachmentInfo, MailContent, MailDraft, MailFilter, MailFolderInfo,
-    MailItem, MailPerson, Meeting, MeetingDraft, MessageExtras, NewCalendarEvent,
+    MailItem, MailPerson, MailSent, Meeting, MeetingDraft, MessageExtras, NewCalendarEvent,
     PersonAvailability, SourceError, SourceFuture, TeamsSource, Transcript, TranscriptTurn,
 };
 use store::{MessageRecord, Store};
@@ -122,6 +122,13 @@ async fn all_day_zone(graph: &graph::Graph) -> Option<String> {
             log::debug!("agent api: mailbox time zone unavailable: {error}");
             None
         }
+    }
+}
+
+fn saved_draft(draft: graph::SavedDraft) -> MailSent {
+    MailSent::Draft {
+        message_id: draft.id,
+        web_link: draft.web_link,
     }
 }
 
@@ -399,7 +406,7 @@ impl TeamsSource for AppSource {
         })
     }
 
-    fn send_mail(&self, draft: MailDraft) -> SourceFuture<'_, ()> {
+    fn send_mail(&self, draft: MailDraft) -> SourceFuture<'_, MailSent> {
         Box::pin(async move {
             let mail = graph::NewMail {
                 to: draft.to,
@@ -409,10 +416,17 @@ impl TeamsSource for AppSource {
                 body: draft.body,
                 html: draft.html,
             };
-            self.mailbox(GUEST_ORG_NO_MAIL)?
-                .send_mail(&mail)
-                .await
-                .map_err(failed)
+            let graph = self.mailbox(GUEST_ORG_NO_MAIL)?;
+            match graph.send_mail(&mail).await {
+                Ok(()) => Ok(MailSent::Sent),
+                // The Teams sign-in has no Mail.Send: the user sends it from Outlook Drafts.
+                Err(error) if error.is_not_granted() => graph
+                    .save_mail_draft(&mail)
+                    .await
+                    .map(saved_draft)
+                    .map_err(failed),
+                Err(error) => Err(failed(error)),
+            }
         })
     }
 
@@ -421,12 +435,18 @@ impl TeamsSource for AppSource {
         message_id: &'a str,
         comment: &'a str,
         reply_all: bool,
-    ) -> SourceFuture<'a, ()> {
+    ) -> SourceFuture<'a, MailSent> {
         Box::pin(async move {
-            self.mailbox(GUEST_ORG_NO_MAIL)?
-                .reply_mail(message_id, comment, reply_all)
-                .await
-                .map_err(failed)
+            let graph = self.mailbox(GUEST_ORG_NO_MAIL)?;
+            match graph.reply_mail(message_id, comment, reply_all).await {
+                Ok(()) => Ok(MailSent::Sent),
+                Err(error) if error.is_not_granted() => graph
+                    .save_reply_draft(message_id, comment, reply_all)
+                    .await
+                    .map(saved_draft)
+                    .map_err(failed),
+                Err(error) => Err(failed(error)),
+            }
         })
     }
 

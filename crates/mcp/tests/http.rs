@@ -58,10 +58,10 @@ impl TeamsSource for FakeSource {
         })
     }
 
-    fn send_mail(&self, draft: MailDraft) -> SourceFuture<'_, ()> {
+    fn send_mail(&self, draft: MailDraft) -> SourceFuture<'_, mcp::MailSent> {
         Box::pin(async move {
             self.record_sent(&draft);
-            Ok(())
+            Ok(mcp::MailSent::Sent)
         })
     }
 

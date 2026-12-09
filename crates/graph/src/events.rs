@@ -12,7 +12,8 @@ use crate::outlook_mail::{MailAddress, address, items, text};
 use crate::urls::segment;
 
 const SCOPE: &str = "Calendars.ReadWrite";
-const SETTINGS_SCOPE: &str = "MailboxSettings.Read";
+/// `MailboxSettings.Read` is not granted to the Teams web app; `ReadWrite` is (see `mailbox.rs`).
+const SETTINGS_SCOPE: &str = "MailboxSettings.ReadWrite";
 const EVENT_FIELDS: &str = "id,subject,start,end,isAllDay,location,organizer,attendees,\
 bodyPreview,isOnlineMeeting,onlineMeeting,showAs,responseStatus,isOrganizer,isCancelled,\
 seriesMasterId,type,webLink";

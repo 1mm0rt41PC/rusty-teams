@@ -1,6 +1,8 @@
 //! Outlook mail of the signed-in user (`/me/messages`, `/me/mailFolders`, `/me/sendMail`).
 //!
-//! Only used by the MCP agent tools; the app itself has no mail view.
+//! Only used by the MCP agent tools; the app itself has no mail view. The Teams web app's Graph
+//! token carries `Mail.ReadWrite` but not `Mail.Send` on tenants seen so far: reading, moving
+//! and saving drafts work, sending is refused before any request leaves the page.
 
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
@@ -20,6 +22,13 @@ ccRecipients,bccRecipients,replyTo,receivedDateTime,sentDateTime,bodyPreview,bod
 hasAttachments,importance,flag,webLink";
 /// Graph answers the body as plain text instead of the stored HTML.
 const PREFER_TEXT: (&str, &str) = ("Prefer", "outlook.body-content-type=\"text\"");
+
+/// A message saved in the Drafts folder, to send from Outlook.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedDraft {
+    pub id: String,
+    pub web_link: Option<String>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MailAddress {
@@ -157,6 +166,39 @@ impl Graph {
         Ok(())
     }
 
+    /// Saves the mail in Drafts instead of sending it (`Mail.ReadWrite`).
+    pub async fn save_mail_draft(&self, mail: &NewMail) -> Result<SavedDraft> {
+        let url = format!("{GRAPH}/v1.0/me/messages");
+        let message = send_mail_body(mail)["message"].take();
+        self.draft_from(Method::Post, &url, message).await
+    }
+
+    /// A reply with `comment` above the quoted original, saved in Drafts (`Mail.ReadWrite`).
+    pub async fn save_reply_draft(
+        &self,
+        message_id: &str,
+        comment: &str,
+        reply_all: bool,
+    ) -> Result<SavedDraft> {
+        let action = if reply_all {
+            "createReplyAll"
+        } else {
+            "createReply"
+        };
+        let url = format!("{GRAPH}/v1.0/me/messages/{}/{action}", segment(message_id));
+        self.draft_from(Method::Post, &url, json!({ "comment": comment }))
+            .await
+    }
+
+    async fn draft_from(&self, method: Method, url: &str, body: Value) -> Result<SavedDraft> {
+        let answer = self
+            .session()
+            .request(method, url, &Scope::graph(READ_WRITE_SCOPE), Some(body))
+            .await?;
+        parse_saved_draft(&answer.body)
+            .ok_or_else(|| Error::from(session::Error::api(200, url, answer.body.clone())))
+    }
+
     /// Moves a message; Graph gives the moved copy a new id, which is returned.
     pub async fn move_mail(&self, message_id: &str, destination: &str) -> Result<String> {
         let url = format!("{GRAPH}/v1.0/me/messages/{}/move", segment(message_id));
@@ -226,6 +268,13 @@ pub fn mail_list_url(query: &MailListQuery) -> String {
         }
     }
     format!("{base}?{}", parts.join("&"))
+}
+
+fn parse_saved_draft(value: &Value) -> Option<SavedDraft> {
+    Some(SavedDraft {
+        id: text(value, "id")?,
+        web_link: text(value, "webLink"),
+    })
 }
 
 pub fn send_mail_body(mail: &NewMail) -> Value {
@@ -431,6 +480,20 @@ mod tests {
                 && !search.contains("$skip")
                 && !search.contains("$filter")
         );
+    }
+
+    #[test]
+    fn a_saved_draft_keeps_its_id_and_link() {
+        // Shape of POST /me/messages and /createReply answers, Graph v1.0 reference, demo values.
+        let draft = parse_saved_draft(&json!({
+            "id": "AAMkDraft=",
+            "isDraft": true,
+            "webLink": "https://outlook.office365.com/owa/?ItemID=AAMkDraft%3D&exvsurl=1&viewmodel=ReadMessageItem"
+        }))
+        .unwrap();
+        assert_eq!(draft.id, "AAMkDraft=");
+        assert!(draft.web_link.unwrap().contains("ItemID=AAMkDraft"));
+        assert!(parse_saved_draft(&json!({"webLink": "x"})).is_none());
     }
 
     #[test]
