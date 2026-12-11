@@ -16,7 +16,8 @@ use serde_json::json;
 use store::{HIGHLIGHT_END, HIGHLIGHT_START, MessageRecord, RecentScope, Store};
 
 use crate::hub::{
-    AgentHub, FreeWritingAsk, NewProposal, NewReactionProposal, ProposalImage, ProposalMention,
+    AgentHub, FreeWritingAsk, MailAction, NewProposal, NewReactionProposal, ProposalImage,
+    ProposalMention,
 };
 use crate::meetings::{
     CreateMeetingParams, FindAvailabilityParams, MEETINGS_DISABLED, availability_request,
@@ -259,6 +260,10 @@ pub struct MoveMailParams {
     pub message_id: String,
     /// Destination folder: a well-known name or a folder id from list_mail_folders.
     pub destination: String,
+    /// Your session id, so the user can tell actions of different sessions apart.
+    pub session_id: Option<String>,
+    /// Your name, shown to the user on the approval card.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -269,6 +274,10 @@ pub struct SendMailParams {
     pub subject: String,
     /// The plain-text body.
     pub body: String,
+    /// Your session id, so the user can tell actions of different sessions apart.
+    pub session_id: Option<String>,
+    /// Your name, shown to the user on the approval card.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -279,6 +288,10 @@ pub struct CreateDraftParams {
     pub subject: String,
     /// The plain-text body.
     pub body: String,
+    /// Your session id, so the user can tell actions of different sessions apart.
+    pub session_id: Option<String>,
+    /// Your name, shown to the user on the approval card.
+    pub agent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -973,7 +986,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "Wait up to timeout_seconds (default 25, max 50) for events in allowed conversations: new_message, user_typing, user_sent, proposal_resolved (outcome sent = sent unchanged and queued for delivery, edited (also: large images moved into the composer to upload as files), discarded, stale or superseded), reaction_resolved (outcome accepted, discarded or stale), reaction_changed (someone changed the reactions on one of the user's own recent messages: conversation_id, message_id and reactions as in read_messages), free_writing_changed (the user allowed writing without review in a conversation until the given time, or stopped it: until null). Returns {events, next}. Call again with since set to next to continue without missing events. Without since, only events from now on are returned."
+        description = "Wait up to timeout_seconds (default 25, max 50) for events in allowed conversations: new_message, user_typing, user_sent, proposal_resolved (outcome sent = sent unchanged and queued for delivery, edited (also: large images moved into the composer to upload as files), discarded, stale or superseded), reaction_resolved (outcome accepted, discarded or stale), reaction_changed (someone changed the reactions on one of the user's own recent messages: conversation_id, message_id and reactions as in read_messages), free_writing_changed (the user allowed writing without review in a conversation until the given time, or stopped it: until null), mail_resolved (a mail action you proposed was resolved: proposal_id and outcome sent, drafted, moved, discarded or failed). Returns {events, next}. Call again with since set to next to continue without missing events. Without since, only events from now on are returned."
     )]
     async fn wait_for_event(
         &self,
@@ -1231,7 +1244,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = false),
-        description = "Move a message to another folder, to file it. message_id is from list_mail or search_mail; destination is a well-known name (archive, deleteditems, …) or a folder id from list_mail_folders. The move mints a new id, returned as \"id\". Needs the mail permission."
+        description = "Move a message to another folder, to file it. message_id is from list_mail or search_mail; destination is a well-known name (archive, deleteditems, …) or a folder id from list_mail_folders. The move mints a new id, returned as \"id\". By default the user approves it in the app first (state pending, then mail_resolved via wait_for_event with outcome moved, discarded or failed); when the user turned approval off for this tool it moves right away. Needs the mail permission."
     )]
     async fn move_mail(
         &self,
@@ -1244,6 +1257,19 @@ impl TeamsTools {
             ("message_id", &params.message_id),
             ("destination", &params.destination),
         ])?;
+        if self.hub.policy().tool_needs_review(crate::policy::TOOL_MOVE_MAIL) {
+            let proposal = self.hub.propose_mail(
+                MailAction::Move {
+                    message_id: params.message_id,
+                    destination: params.destination,
+                },
+                params.agent,
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
         let moved = self
             .source
             .move_mail(params.message_id, params.destination)
@@ -1254,7 +1280,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = false),
-        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject and body. This sends immediately, so confirm with the user first. Needs the mail permission."
+        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject and body. By default the user approves it in the app first (state pending, then mail_resolved via wait_for_event with outcome sent, discarded or failed); when the user turned approval off for this tool it is sent right away (state sent). Needs the mail permission."
     )]
     async fn send_mail(
         &self,
@@ -1265,6 +1291,20 @@ impl TeamsTools {
         }
         let recipients = clean_recipients(&params.to)?;
         ensure_short(&[("subject", &params.subject)])?;
+        if self.hub.policy().tool_needs_review(crate::policy::TOOL_SEND_MAIL) {
+            let proposal = self.hub.propose_mail(
+                MailAction::Send {
+                    to: recipients,
+                    subject: params.subject,
+                    body: params.body,
+                },
+                params.agent,
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
         self.source
             .send_mail(recipients, params.subject, params.body)
             .await
@@ -1274,7 +1314,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = false),
-        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject and body. The draft is not sent; move it with move_mail or let the user review and send it from Outlook. Needs the mail permission."
+        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject and body. The draft is not sent; move it with move_mail or let the user review and send it from Outlook. By default the user approves it in the app first (state pending, then mail_resolved via wait_for_event with outcome drafted, discarded or failed); when the user turned approval off for this tool it is created right away. Needs the mail permission."
     )]
     async fn create_draft(
         &self,
@@ -1291,6 +1331,20 @@ impl TeamsTools {
             _ => Vec::new(),
         };
         ensure_short(&[("subject", &params.subject)])?;
+        if self.hub.policy().tool_needs_review(crate::policy::TOOL_CREATE_DRAFT) {
+            let proposal = self.hub.propose_mail(
+                MailAction::Draft {
+                    to: recipients,
+                    subject: params.subject,
+                    body: params.body,
+                },
+                params.agent,
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
         let draft = self
             .source
             .create_draft(recipients, params.subject, params.body)

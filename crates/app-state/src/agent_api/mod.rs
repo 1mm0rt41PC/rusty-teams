@@ -1,5 +1,6 @@
 pub mod body;
 pub mod bridge;
+pub mod mail_actions;
 pub mod meetings;
 pub mod pending;
 pub mod source;
@@ -75,6 +76,7 @@ pub struct AgentApi {
     reinstall_note: Option<String>,
     demo: bool,
     announced_meetings: HashSet<String>,
+    announced_mail: HashSet<String>,
 }
 
 struct AgentApiHandle(Entity<AgentApi>);
@@ -151,6 +153,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         reinstall_note: None,
         demo,
         announced_meetings: HashSet::new(),
+        announced_mail: HashSet::new(),
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -158,6 +161,13 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         if demo && api.hub.pending_meetings().is_empty() {
             let _ = api.hub.propose_meeting(
                 crate::demo::agent_meeting_draft(),
+                Some("claude".to_owned()),
+                None,
+            );
+        }
+        if demo && api.hub.pending_mail().is_empty() {
+            let _ = api.hub.propose_mail(
+                crate::demo::agent_mail_action(),
                 Some("claude".to_owned()),
                 None,
             );
@@ -590,6 +600,13 @@ impl AgentApi {
                 meetings::announce(proposal, cx);
             }
             self.announced_meetings = pending.into_iter().map(|proposal| proposal.id).collect();
+        }
+        if matches!(event, mcp::UiEvent::MailProposalsChanged) {
+            let pending = self.hub.pending_mail();
+            for proposal in mail_actions::unannounced(&self.announced_mail, &pending) {
+                mail_actions::announce(proposal, cx);
+            }
+            self.announced_mail = pending.into_iter().map(|proposal| proposal.id).collect();
         }
         if let mcp::UiEvent::ReactionProposalChanged(reaction) = &event
             && let Some(excerpt) = pending::reacted_excerpt(

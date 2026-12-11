@@ -2,6 +2,22 @@ use std::collections::BTreeSet;
 
 pub const DEFAULT_PORT: u16 = 40615;
 
+/// Names of the write tools whose every call the user can require to be
+/// approved in the app, chosen per tool in Settings. They match the MCP tool
+/// method names in `tools.rs`.
+pub const TOOL_SEND_MAIL: &str = "send_mail";
+pub const TOOL_CREATE_DRAFT: &str = "create_draft";
+pub const TOOL_MOVE_MAIL: &str = "move_mail";
+
+/// The write tools that support per-tool approval, in the order the settings
+/// UI lists them. Only mail writes for now; conversation writes stay governed
+/// by the single `review` switch.
+pub const REVIEWABLE_TOOLS: [&str; 3] = [TOOL_SEND_MAIL, TOOL_CREATE_DRAFT, TOOL_MOVE_MAIL];
+
+fn default_review_tools() -> BTreeSet<String> {
+    REVIEWABLE_TOOLS.iter().map(|tool| (*tool).to_owned()).collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Access {
     #[default]
@@ -39,6 +55,10 @@ pub struct AgentPolicy {
     pub transcripts: bool,
     pub meetings: bool,
     pub mail: bool,
+    /// Write tools whose every call the user wants to approve in the app.
+    /// Defaults to the mail writes, so enabling Mail does not let the agent
+    /// send or move mail without a confirmation.
+    pub review_tools: BTreeSet<String>,
 }
 
 impl Default for AgentPolicy {
@@ -54,6 +74,7 @@ impl Default for AgentPolicy {
             transcripts: false,
             meetings: false,
             mail: false,
+            review_tools: default_review_tools(),
         }
     }
 }
@@ -82,6 +103,12 @@ impl AgentPolicy {
     /// unless explicitly enabled, independent of the per-conversation access.
     pub fn can_mail(&self) -> bool {
         self.enabled && self.mail
+    }
+
+    /// Whether a call to this write tool should be held for the user to
+    /// approve in the app rather than carried out at once.
+    pub fn tool_needs_review(&self, tool: &str) -> bool {
+        self.review_tools.contains(tool)
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {
@@ -220,6 +247,20 @@ mod tests {
         );
         assert_eq!(policy.chats, Access::None);
         assert_eq!(policy.channels, Access::None);
+        assert!(policy.tool_needs_review(TOOL_SEND_MAIL));
+        assert!(policy.tool_needs_review(TOOL_CREATE_DRAFT));
+        assert!(policy.tool_needs_review(TOOL_MOVE_MAIL));
+    }
+
+    #[test]
+    fn per_tool_review_follows_the_set() {
+        let mut policy = AgentPolicy::default();
+        assert!(policy.tool_needs_review(TOOL_SEND_MAIL));
+        policy.review_tools.remove(TOOL_SEND_MAIL);
+        assert!(!policy.tool_needs_review(TOOL_SEND_MAIL));
+        assert!(!policy.tool_needs_review("read_messages"));
+        policy.review_tools.insert("read_messages".to_owned());
+        assert!(policy.tool_needs_review("read_messages"));
     }
 
     #[test]

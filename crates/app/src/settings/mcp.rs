@@ -937,16 +937,50 @@ impl McpView {
             (
                 "mcp-mail",
                 "Mail",
-                if policy.review {
-                    "Read, search, file and send Outlook mail. Sending is not reviewed - it goes out as you"
-                } else {
-                    "Read, search, file and send Outlook mail right away, as you"
-                },
+                "Read, search, file, draft and send Outlook mail. Pick below which writes need your approval",
                 theme::amber(),
                 policy.mail,
                 |policy| policy.mail = !policy.mail,
             ),
         ];
+        // When Mail is on, one "approve before…" checkbox per mail write tool. Each toggles
+        // the tool's membership in review_tools, so the user picks which calls wait for them.
+        let approval_rows: Vec<Stateful<Div>> = if policy.mail {
+            mcp::REVIEWABLE_TOOLS
+                .iter()
+                .map(|tool| {
+                    let tool = *tool;
+                    let on = policy.tool_needs_review(tool);
+                    let (id, title): (&'static str, &'static str) = match tool {
+                        mcp::TOOL_SEND_MAIL => ("mcp-approve-send", "Approve before sending mail"),
+                        mcp::TOOL_CREATE_DRAFT => {
+                            ("mcp-approve-draft", "Approve before saving a draft")
+                        }
+                        mcp::TOOL_MOVE_MAIL => ("mcp-approve-move", "Approve before moving mail"),
+                        _ => ("mcp-approve-other", "Approve before this write"),
+                    };
+                    let detail = if on {
+                        "Each call waits for you to approve it in the app"
+                    } else {
+                        "Carried out right away, as you"
+                    };
+                    let color = if on { theme::text_muted() } else { theme::amber() };
+                    toggle_row(id, title, detail, color, on).on_click(cx.listener(
+                        move |_, _, _, cx| {
+                            agent_api::update_policy(cx, move |policy| {
+                                if policy.review_tools.contains(tool) {
+                                    policy.review_tools.remove(tool);
+                                } else {
+                                    policy.review_tools.insert(tool.to_owned());
+                                }
+                            })
+                        },
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         v_flex()
             .w_full()
             .child(self.scope_block(Scope::Chats, &policy, &titles, cx))
@@ -955,6 +989,7 @@ impl McpView {
                 toggle_row(id, title, detail, color, on)
                     .on_click(cx.listener(move |_, _, _, cx| agent_api::update_policy(cx, flip)))
             }))
+            .children(approval_rows)
             .child(note_box(
                 if policy.review {
                     "Agents only see what is allowed here. They never send - you do."

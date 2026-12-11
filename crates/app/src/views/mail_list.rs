@@ -74,7 +74,22 @@ fn header_button(
         .on_click(move |_, _, cx| on_click(cx))
 }
 
+/// The list column: any pending agent mail-approval cards on top, then the inbox.
 pub fn body(state: &Entity<AppState>, cx: &App) -> AnyElement {
+    let cards = super::mail_proposal_card::mail_proposal_cards(cx);
+    let content = inbox(state, cx);
+    if cards.is_empty() {
+        return content;
+    }
+    v_flex()
+        .size_full()
+        .min_h_0()
+        .child(v_flex().flex_none().children(cards))
+        .child(content)
+        .into_any_element()
+}
+
+fn inbox(state: &Entity<AppState>, cx: &App) -> AnyElement {
     let app = state.read(cx);
     if app.mail_messages.is_empty() {
         let text = if app.mail_messages_failed {

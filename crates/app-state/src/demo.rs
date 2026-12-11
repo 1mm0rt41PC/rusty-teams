@@ -983,6 +983,16 @@ pub fn agent_meeting_draft() -> mcp::MeetingDraft {
     }
 }
 
+pub fn agent_mail_action() -> mcp::MailAction {
+    mcp::MailAction::Send {
+        to: vec!["jonas.ortega@example.com".to_owned()],
+        subject: "Release 42 regression summary".to_owned(),
+        body: "Hi Jonas,\n\nThe staging regression suite is green: 412 passed, 0 failed. \
+            I think we are clear for Friday's rollout.\n\nMara"
+            .to_owned(),
+    }
+}
+
 const AGENT_DEMO_PROPOSAL: &str = "I ran the regression suite on staging: 412 passed, 0 failed. The release candidate is good to ship, @Mara Lindqvist.";
 
 fn seed_agent_access(store: &Store) {

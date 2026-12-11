@@ -19,6 +19,7 @@ const CAPTION_CAPACITY: usize = 2000;
 const PENDING_STATE: &str = "pending";
 const PROPOSAL_PERMITS: usize = 4;
 const MAX_PENDING_MEETINGS: usize = 5;
+const MAX_PENDING_MAIL: usize = 5;
 pub const MIN_WAKEUP_DELAY: Duration = Duration::from_secs(60);
 pub const MAX_WAKEUP_DELAY: Duration = Duration::from_secs(24 * 60 * 60);
 const NOT_AN_APP_SESSION: &str = "schedule_wakeup only works in a session rusty-teams started (Answer, Build this or a send to a session); in your own session use your client's scheduling";
@@ -126,6 +127,66 @@ pub enum MeetingOutcome {
     Failed,
 }
 
+/// A write to the mailbox the user chose to approve before it happens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MailAction {
+    Send {
+        to: Vec<String>,
+        subject: String,
+        body: String,
+    },
+    Draft {
+        to: Vec<String>,
+        subject: String,
+        body: String,
+    },
+    Move {
+        message_id: String,
+        destination: String,
+    },
+}
+
+impl MailAction {
+    /// The MCP tool this action came from, for the per-tool review setting.
+    pub fn tool(&self) -> &'static str {
+        match self {
+            MailAction::Send { .. } => crate::policy::TOOL_SEND_MAIL,
+            MailAction::Draft { .. } => crate::policy::TOOL_CREATE_DRAFT,
+            MailAction::Move { .. } => crate::policy::TOOL_MOVE_MAIL,
+        }
+    }
+
+    /// A one-line summary for the approval card.
+    pub fn summary(&self) -> String {
+        match self {
+            MailAction::Send { to, subject, .. } => {
+                format!("Send to {}: {}", to.join(", "), subject)
+            }
+            MailAction::Draft { subject, .. } => format!("Save a draft: {subject}"),
+            MailAction::Move { destination, .. } => format!("Move a message to {destination}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MailProposal {
+    pub id: String,
+    pub action: MailAction,
+    pub agent: Option<String>,
+    pub session_id: Option<String>,
+    pub created_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MailOutcome {
+    Sent,
+    Drafted,
+    Moved,
+    Discarded,
+    Failed,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CaptionLine {
     #[serde(skip)]
@@ -218,19 +279,24 @@ pub enum EventKind {
         #[serde(skip_serializing_if = "Option::is_none")]
         join_url: Option<String>,
     },
+    MailResolved {
+        proposal_id: String,
+        outcome: MailOutcome,
+    },
 }
 
 impl EventKind {
     fn visible(&self, policy: &AgentPolicy) -> bool {
         match self {
             EventKind::MeetingResolved { .. } => policy.can_organize_meetings(),
+            EventKind::MailResolved { .. } => policy.can_mail(),
             other => policy.can_read_any_kind(other.conversation_id()),
         }
     }
 
     pub fn conversation_id(&self) -> &str {
         match self {
-            EventKind::MeetingResolved { .. } => "",
+            EventKind::MeetingResolved { .. } | EventKind::MailResolved { .. } => "",
             EventKind::NewMessage {
                 conversation_id, ..
             }
@@ -272,6 +338,7 @@ pub enum UiEvent {
         message_id: String,
     },
     MeetingProposalsChanged,
+    MailProposalsChanged,
     WakeupScheduled(Wakeup),
 }
 
@@ -285,6 +352,7 @@ struct HubState {
     captions: HashMap<String, VecDeque<CaptionLine>>,
     free_writing: HashMap<String, FreeWriting>,
     pending_meetings: Vec<MeetingProposal>,
+    pending_mail: Vec<MailProposal>,
     app_sessions: HashSet<String>,
 }
 
@@ -769,6 +837,62 @@ impl AgentHub {
         let _ = self.ui.send(UiEvent::MeetingProposalsChanged);
     }
 
+    pub fn propose_mail(
+        &self,
+        action: MailAction,
+        agent: Option<String>,
+        session_id: Option<String>,
+    ) -> Result<MailProposal, String> {
+        let mut state = self.lock();
+        if state.pending_mail.len() >= MAX_PENDING_MAIL {
+            return Err(format!(
+                "{MAX_PENDING_MAIL} mail actions already wait for the user's review; wait for mail_resolved"
+            ));
+        }
+        let proposal = MailProposal {
+            id: uuid::Uuid::new_v4().to_string(),
+            action,
+            agent,
+            session_id,
+            created_at: Utc::now(),
+        };
+        state.pending_mail.push(proposal.clone());
+        drop(state);
+        let _ = self.ui.send(UiEvent::MailProposalsChanged);
+        Ok(proposal)
+    }
+
+    pub fn pending_mail(&self) -> Vec<MailProposal> {
+        self.lock().pending_mail.clone()
+    }
+
+    pub fn take_mail(&self, proposal_id: &str) -> Option<MailProposal> {
+        let mut state = self.lock();
+        let index = state
+            .pending_mail
+            .iter()
+            .position(|proposal| proposal.id == proposal_id)?;
+        Some(state.pending_mail.remove(index))
+    }
+
+    pub fn resolve_mail(&self, proposal_id: &str, outcome: MailOutcome) {
+        {
+            let mut state = self.lock();
+            state
+                .pending_mail
+                .retain(|proposal| proposal.id != proposal_id);
+            push_event(
+                &mut state,
+                EventKind::MailResolved {
+                    proposal_id: proposal_id.to_owned(),
+                    outcome,
+                },
+            );
+        }
+        self.wake.notify_waiters();
+        let _ = self.ui.send(UiEvent::MailProposalsChanged);
+    }
+
     fn events_after(&self, cursor: u64) -> (Vec<Event>, u64) {
         let state = self.lock();
         let events = state
@@ -1036,6 +1160,54 @@ mod tests {
             ),
             (kept.id.as_str(), "Agenda", Some("claude"))
         );
+    }
+
+    fn send_action(subject: &str) -> MailAction {
+        MailAction::Send {
+            to: vec!["a@example.com".to_owned()],
+            subject: subject.to_owned(),
+            body: "Body".to_owned(),
+        }
+    }
+
+    #[test]
+    fn at_most_five_mail_actions_wait_for_review() {
+        let (hub, _receiver, _store) = hub_with(open_policy());
+        let first = hub.propose_mail(send_action("one"), None, None).unwrap();
+        for _ in 0..4 {
+            hub.propose_mail(send_action("more"), None, None).unwrap();
+        }
+        assert!(hub.propose_mail(send_action("over"), None, None).is_err());
+        assert_eq!(hub.pending_mail().len(), 5);
+        hub.resolve_mail(&first.id, MailOutcome::Discarded);
+        assert_eq!(hub.pending_mail().len(), 4);
+        assert!(hub.propose_mail(send_action("room"), None, None).is_ok());
+    }
+
+    #[tokio::test]
+    async fn taking_a_mail_action_and_resolving_it_emits_the_outcome() {
+        let (hub, mut receiver, _store) = hub_with(AgentPolicy {
+            mail: true,
+            ..open_policy()
+        });
+        let proposal = hub
+            .propose_mail(send_action("Report"), Some("claude".to_owned()), None)
+            .unwrap();
+        assert!(matches!(receiver.recv().await, Some(UiEvent::MailProposalsChanged)));
+        assert_eq!(proposal.action.tool(), crate::policy::TOOL_SEND_MAIL);
+        let taken = hub.take_mail(&proposal.id).unwrap();
+        assert_eq!(taken.id, proposal.id);
+        assert!(hub.pending_mail().is_empty());
+        hub.resolve_mail(&proposal.id, MailOutcome::Sent);
+        assert!(matches!(receiver.recv().await, Some(UiEvent::MailProposalsChanged)));
+        let (events, _) = hub.wait_events(Some(0), SHORT).await;
+        assert!(events.iter().any(|event| matches!(
+            event.kind,
+            EventKind::MailResolved {
+                outcome: MailOutcome::Sent,
+                ..
+            }
+        )));
     }
 
     #[test]

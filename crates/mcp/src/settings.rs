@@ -87,6 +87,10 @@ fn serialize(policy: &AgentPolicy) -> String {
         ("transcripts", policy.transcripts.to_string()),
         ("meetings", policy.meetings.to_string()),
         ("mail", policy.mail.to_string()),
+        (
+            "review_tools",
+            policy.review_tools.iter().cloned().collect::<Vec<_>>().join(","),
+        ),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}"))
@@ -112,6 +116,13 @@ fn parse(text: &str) -> AgentPolicy {
             "transcripts" => policy.transcripts = flag,
             "meetings" => policy.meetings = flag,
             "mail" => policy.mail = flag,
+            "review_tools" => {
+                policy.review_tools = value
+                    .split(',')
+                    .filter(|tool| !tool.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -140,8 +151,22 @@ mod tests {
             transcripts: true,
             meetings: true,
             mail: true,
+            review_tools: ["send_mail", "move_mail"]
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect(),
         };
         assert_eq!(parse(&serialize(&policy)), policy);
+    }
+
+    #[test]
+    fn an_empty_review_set_round_trips_and_does_not_fall_back_to_the_default() {
+        let policy = AgentPolicy {
+            review_tools: BTreeSet::new(),
+            ..AgentPolicy::default()
+        };
+        assert_eq!(parse(&serialize(&policy)), policy);
+        assert!(parse(&serialize(&policy)).review_tools.is_empty());
     }
 
     #[test]
