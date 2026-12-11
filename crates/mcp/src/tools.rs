@@ -1283,8 +1283,11 @@ impl TeamsTools {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
         }
+        // A draft may have no recipients. Only validate when at least one
+        // non-blank address is given, so an all-blank list yields an empty
+        // draft rather than an error.
         let recipients = match params.to {
-            Some(to) if !to.is_empty() => clean_recipients(&to)?,
+            Some(to) if to.iter().any(|a| !a.trim().is_empty()) => clean_recipients(&to)?,
             _ => Vec::new(),
         };
         ensure_short(&[("subject", &params.subject)])?;
@@ -1446,7 +1449,7 @@ fn ensure_short(arguments: &[(&str, &str)]) -> Result<(), String> {
     }
 }
 
-/// Trim, drop empties, require an '@', dedup and cap the recipient list.
+/// Trim, drop empties, validate the address shape, dedup and cap the list.
 fn clean_recipients(addresses: &[String]) -> Result<Vec<String>, String> {
     let mut seen = std::collections::BTreeSet::new();
     let mut recipients = Vec::new();
@@ -1455,7 +1458,7 @@ fn clean_recipients(addresses: &[String]) -> Result<Vec<String>, String> {
         if address.is_empty() {
             continue;
         }
-        if !address.contains('@') || address.chars().count() > MAX_ARGUMENT_CHARACTERS {
+        if !looks_like_email(address) || address.chars().count() > MAX_ARGUMENT_CHARACTERS {
             return Err(format!("not a valid email address: {address}"));
         }
         if seen.insert(address.to_owned()) {
@@ -1469,6 +1472,26 @@ fn clean_recipients(addresses: &[String]) -> Result<Vec<String>, String> {
         return Err("too many recipients (max 20)".to_owned());
     }
     Ok(recipients)
+}
+
+/// A conservative "looks like `local@domain`" check: exactly one '@', a
+/// non-empty local part, a domain with a dot, and no internal whitespace. It
+/// rejects obvious typos (`a@`, `@b`, `x@y@z`) before the mail is dispatched;
+/// it is not a full RFC 5322 validator.
+fn looks_like_email(address: &str) -> bool {
+    if address.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = address.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        }
+        _ => false,
+    }
 }
 
 fn name_matches(display_name: &str, name: &str) -> bool {
@@ -1905,8 +1928,43 @@ fn chat_kind(chat: &store::ChatRecord) -> ConversationKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{name_matches, post_subject, text_occurrences};
+    use super::{clean_recipients, looks_like_email, name_matches, post_subject, text_occurrences};
     use crate::policy::ConversationKind;
+
+    #[test]
+    fn looks_like_email_accepts_plausible_and_rejects_typos() {
+        assert!(looks_like_email("ada@example.com"));
+        assert!(looks_like_email("a.b+tag@sub.example.co.uk"));
+        assert!(!looks_like_email("a@"));
+        assert!(!looks_like_email("@b.com"));
+        assert!(!looks_like_email("x@y@z.com"));
+        assert!(!looks_like_email("no-at-sign"));
+        assert!(!looks_like_email("user@localhost"));
+        assert!(!looks_like_email("user@.com"));
+        assert!(!looks_like_email("user@domain."));
+        assert!(!looks_like_email("a b@c.com"));
+    }
+
+    #[test]
+    fn clean_recipients_trims_dedups_and_validates() {
+        assert_eq!(
+            clean_recipients(&[
+                " a@x.com ".to_owned(),
+                "a@x.com".to_owned(),
+                "b@y.io".to_owned()
+            ])
+            .unwrap(),
+            vec!["a@x.com".to_owned(), "b@y.io".to_owned()]
+        );
+        // Blanks are skipped; an all-blank or empty list has no valid address.
+        assert!(clean_recipients(&["   ".to_owned()]).is_err());
+        assert!(clean_recipients(&[]).is_err());
+        // One bad address fails the whole list.
+        assert!(clean_recipients(&["a@x.com".to_owned(), "nope".to_owned()]).is_err());
+        // More than 20 is refused.
+        let many: Vec<String> = (0..21).map(|i| format!("u{i}@x.com")).collect();
+        assert!(clean_recipients(&many).is_err());
+    }
 
     #[test]
     fn a_subject_is_only_for_a_new_channel_post() {

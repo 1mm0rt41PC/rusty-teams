@@ -26,6 +26,9 @@ const READ_WRITE: &str = "Mail.ReadWrite";
 /// Fields pulled for a listing or search row (no body: keep answers small).
 const SUMMARY_SELECT: &str =
     "Id,Subject,From,ToRecipients,ReceivedDateTime,IsRead,HasAttachments,BodyPreview,WebLink";
+/// Page cap for a `@odata.nextLink` walk: 100 pages of 100 is 10k folders, far
+/// beyond any real mailbox, and bounds the loop if the server misbehaves.
+const MAX_PAGES: usize = 100;
 
 impl Graph {
     fn mail_scope(name: &'static str) -> Scope {
@@ -40,13 +43,34 @@ impl Graph {
             .body)
     }
 
+    /// GETs every page of a collection, following `@odata.nextLink`, and answers
+    /// one `{ "value": [...] }` holding all rows. Used where completeness matters
+    /// (folder listings); message listings stay a single capped page on purpose.
+    /// Capped at [`MAX_PAGES`] pages so a misbehaving `nextLink` cannot loop.
+    async fn outlook_get_all(&self, url: &str) -> Result<Value> {
+        let mut all: Vec<Value> = Vec::new();
+        let mut next = Some(url.to_owned());
+        for _ in 0..MAX_PAGES {
+            let Some(link) = next.take() else { break };
+            let body = self.outlook_get(&link).await?;
+            if let Some(rows) = body.get("value").and_then(Value::as_array) {
+                all.extend(rows.iter().cloned());
+            }
+            next = body
+                .get("@odata.nextLink")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+        }
+        Ok(json!({ "value": all }))
+    }
+
     /// The mailbox's top-level mail folders (Inbox, Archive, custom folders, …)
     /// with their ids, so an agent can file a message in the right place.
     pub async fn mail_folders(&self) -> Result<Value> {
         let url = format!(
             "{API}/me/mailfolders?$top=100&$select=Id,DisplayName,TotalItemCount,UnreadItemCount"
         );
-        let body = self.outlook_get(&url).await?;
+        let body = self.outlook_get_all(&url).await?;
         Ok(json!({ "folders": reshape_folders(&body) }))
     }
 
@@ -67,7 +91,7 @@ impl Graph {
                     segment(id),
                 ),
             };
-            let body = self.outlook_get(&url).await?;
+            let body = self.outlook_get_all(&url).await?;
             for folder in items(&body) {
                 let name = folder
                     .get("DisplayName")
@@ -115,7 +139,7 @@ impl Graph {
         let url = format!(
             "{API}/me/messages?$top={}&$select={SUMMARY_SELECT}&$search={}",
             top.clamp(1, 50),
-            segment(&format!("\"{query}\"")),
+            segment(&search_expression(query)),
         );
         let body = self.outlook_get(&url).await?;
         Ok(json!({ "query": query, "messages": reshape_messages(&body) }))
@@ -200,6 +224,21 @@ impl Graph {
             .await?;
         Ok(())
     }
+}
+
+/// The `$search` value for a user query. Outlook needs the KQL expression
+/// wrapped in double quotes and has no clean way to escape a quote inside it,
+/// so embedded quotes are dropped (a phrase the user typed with quotes still
+/// matches as its words). Field keywords such as `from:` are left untouched.
+fn search_expression(query: &str) -> String {
+    format!(
+        "\"{}\"",
+        query
+            .replace('"', " ")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    )
 }
 
 /// The Outlook REST v2.0 `sendmail` payload. v2.0 is PascalCase, unlike Graph.
@@ -318,6 +357,22 @@ mod tests {
         );
         assert!(draft.get("Message").is_none());
         assert!(draft.get("SaveToSentItems").is_none());
+    }
+
+    #[test]
+    fn search_expression_wraps_and_drops_embedded_quotes() {
+        // Plain words: wrapped once.
+        assert_eq!(search_expression("budget report"), "\"budget report\"");
+        // Field keywords survive untouched.
+        assert_eq!(
+            search_expression("from:alice subject:invoice"),
+            "\"from:alice subject:invoice\""
+        );
+        // A quote the user typed is dropped, so the KQL stays well-formed.
+        assert_eq!(search_expression("\"status report\""), "\"status report\"");
+        assert_eq!(search_expression("say \"hi\" now"), "\"say hi now\"");
+        // Stray whitespace is collapsed.
+        assert_eq!(search_expression("  a   b  "), "\"a b\"");
     }
 
     #[test]
