@@ -2,6 +2,8 @@ use std::collections::VecDeque;
 
 use app_base::orgs::Org;
 
+use super::stack::ProposalTarget;
+
 const CAPACITY: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -11,6 +13,9 @@ pub struct DesktopTarget {
     pub org: Option<Org>,
     pub is_channel: bool,
     pub proposal_id: Option<String>,
+    /// Set for a mail/meeting approval, which has no conversation: a click opens
+    /// the Mail tab or the Calendar instead of resolving `conversation_id`.
+    pub external: Option<ProposalTarget>,
 }
 
 #[derive(Default)]
@@ -49,6 +54,7 @@ mod tests {
             org: None,
             is_channel: false,
             proposal_id: None,
+            external: None,
         }
     }
 

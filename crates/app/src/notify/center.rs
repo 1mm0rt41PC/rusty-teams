@@ -1609,6 +1609,10 @@ impl NotificationCenter {
                             .agent
                             .as_ref()
                             .and_then(|agent| agent.proposal_id().map(str::to_owned)),
+                        external: toast
+                            .agent
+                            .as_ref()
+                            .and_then(|agent| agent.external_proposal().map(|(_, target)| target)),
                     },
                 );
             }
@@ -2125,6 +2129,14 @@ impl NotificationCenter {
         target: super::desktop_targets::DesktopTarget,
         cx: &mut Context<Self>,
     ) {
+        if let Some(external) = target.external {
+            self.raise_main_window(cx);
+            self.app.update(cx, |state, cx| match external {
+                ProposalTarget::Mail => state.open_mail(cx),
+                ProposalTarget::Calendar => state.reveal_calendar(cx),
+            });
+            return;
+        }
         if let Some(proposal_id) = &target.proposal_id {
             agent_api::mark_proposal_seen(proposal_id, cx);
         }
