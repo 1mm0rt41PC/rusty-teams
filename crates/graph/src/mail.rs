@@ -103,6 +103,45 @@ impl Graph {
         Ok(json!({ "id": new_id, "destination": destination }))
     }
 
+    /// Creates a draft (an unsent message) in the Drafts folder and returns its
+    /// id, so it can then be moved or edited. `to` are SMTP addresses.
+    pub async fn create_draft(&self, to: &[String], subject: &str, body: &str) -> Result<Value> {
+        let created = self
+            .session()
+            .request(
+                Method::Post,
+                &format!("{API}/me/messages"),
+                &Self::mail_scope(READ_WRITE),
+                Some(draft_body(to, subject, body)),
+            )
+            .await?
+            .body;
+        Ok(json!({
+            "id": created.get("Id").and_then(Value::as_str),
+            "subject": created.get("Subject").and_then(Value::as_str),
+            "web_link": created.get("WebLink").and_then(Value::as_str),
+        }))
+    }
+
+    /// Creates a top-level mail folder and returns its id and name. Outlook
+    /// answers an error if a sibling folder already has that name.
+    pub async fn create_mail_folder(&self, display_name: &str) -> Result<Value> {
+        let created = self
+            .session()
+            .request(
+                Method::Post,
+                &format!("{API}/me/mailfolders"),
+                &Self::mail_scope(READ_WRITE),
+                Some(json!({ "DisplayName": display_name })),
+            )
+            .await?
+            .body;
+        Ok(json!({
+            "id": created.get("Id").and_then(Value::as_str),
+            "name": created.get("DisplayName").and_then(Value::as_str),
+        }))
+    }
+
     /// Sends a plain-text mail from the signed-in mailbox, saved to Sent Items.
     /// `to` are SMTP addresses. `202 Accepted`; a non-2xx is returned as error.
     pub async fn send_mail(&self, to: &[String], subject: &str, body: &str) -> Result<()> {
@@ -120,17 +159,22 @@ impl Graph {
 
 /// The Outlook REST v2.0 `sendmail` payload. v2.0 is PascalCase, unlike Graph.
 pub fn sendmail_body(to: &[String], subject: &str, body: &str) -> Value {
+    json!({
+        "Message": draft_body(to, subject, body),
+        "SaveToSentItems": "true",
+    })
+}
+
+/// A plain-text message resource (used as a draft, and inside `sendmail_body`).
+fn draft_body(to: &[String], subject: &str, body: &str) -> Value {
     let recipients: Vec<Value> = to
         .iter()
         .map(|address| json!({ "EmailAddress": { "Address": address } }))
         .collect();
     json!({
-        "Message": {
-            "Subject": subject,
-            "Body": { "ContentType": "Text", "Content": body },
-            "ToRecipients": recipients,
-        },
-        "SaveToSentItems": "true",
+        "Subject": subject,
+        "Body": { "ContentType": "Text", "Content": body },
+        "ToRecipients": recipients,
     })
 }
 
@@ -216,6 +260,19 @@ mod tests {
         assert_eq!(recipients.len(), 2);
         assert_eq!(recipients[0]["EmailAddress"]["Address"], "a@b.com");
         assert_eq!(recipients[1]["EmailAddress"]["Address"], "c@d.com");
+    }
+
+    #[test]
+    fn draft_body_is_a_bare_message_without_the_send_wrapper() {
+        let draft = draft_body(&["x@y.com".to_owned()], "Hi", "Yo");
+        assert_eq!(draft["Subject"], "Hi");
+        assert_eq!(draft["Body"]["Content"], "Yo");
+        assert_eq!(
+            draft["ToRecipients"][0]["EmailAddress"]["Address"],
+            "x@y.com"
+        );
+        assert!(draft.get("Message").is_none());
+        assert!(draft.get("SaveToSentItems").is_none());
     }
 
     #[test]
