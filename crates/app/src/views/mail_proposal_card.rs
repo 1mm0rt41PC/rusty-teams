@@ -20,9 +20,7 @@ const BODY_LINES: usize = 3;
 /// Title and the line under it for each kind of mail action.
 fn headline(action: &MailAction) -> (String, String) {
     match action {
-        MailAction::Send { to, subject, .. } => {
-            (subject.clone(), format!("To {}", to.join(", ")))
-        }
+        MailAction::Send { to, subject, .. } => (subject.clone(), format!("To {}", to.join(", "))),
         MailAction::Draft { to, subject, .. } => {
             let recipients = if to.is_empty() {
                 "No recipients".to_owned()
@@ -31,9 +29,10 @@ fn headline(action: &MailAction) -> (String, String) {
             };
             (format!("Draft: {subject}"), recipients)
         }
-        MailAction::Move { destination, .. } => {
-            ("Move a message".to_owned(), format!("To folder {destination}"))
-        }
+        MailAction::Move { destination, .. } => (
+            "Move a message".to_owned(),
+            format!("To folder {destination}"),
+        ),
     }
 }
 

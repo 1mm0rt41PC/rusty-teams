@@ -219,10 +219,14 @@ impl McpView {
         port_input.update(cx, |input, cx| {
             input.set_value(port.to_string(), window, cx)
         });
-        let origins_value = policy.extra_origins.iter().cloned().collect::<Vec<_>>().join(", ");
-        let origins_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("http://127.0.0.1:8480")
-        });
+        let origins_value = policy
+            .extra_origins
+            .iter()
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(", ");
+        let origins_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("http://127.0.0.1:8480"));
         origins_input.update(cx, |input, cx| input.set_value(origins_value, window, cx));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mut subscriptions = vec![
@@ -1022,7 +1026,11 @@ impl McpView {
                     } else {
                         "Carried out right away, as you"
                     };
-                    let color = if on { theme::text_muted() } else { theme::amber() };
+                    let color = if on {
+                        theme::text_muted()
+                    } else {
+                        theme::amber()
+                    };
                     toggle_row(id, title, detail, color, on).on_click(cx.listener(
                         move |_, _, _, cx| {
                             agent_api::update_policy(cx, move |policy| {
