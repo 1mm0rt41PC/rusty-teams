@@ -106,7 +106,7 @@ fn card(proposal: &MailProposal, now: chrono::DateTime<Utc>) -> Div {
                 .gap(px(8.))
                 .child(card_button(
                     "mail-proposal-approve",
-                    "Approve".into(),
+                    SharedString::from("Approve"),
                     theme::accent(),
                     theme::on_accent(),
                     approve,
