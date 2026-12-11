@@ -350,6 +350,16 @@ notify:
   video: Video
   join: Join
   snooze: Snooze
+  reply_placeholder: Reply ...
+  mention: Mention
+  new_count: "%{count} new"
+  hint_send: send
+  hint_new_line: new line
+  hint_close: close
+  sent_to: "Sent to %{name}"
+  could_not_send: "Couldn't send"
+  hide_all: Hide all
+  more_waiting: "%{count} more waiting"
 install:
   title: Install Rusty Teams?
   body: "Put Rusty Teams into %{folder} and add it to the application menu?"
@@ -667,6 +677,14 @@ agents:
     start: Start
     message_placeholder: Type the message to send
     chat_invisible: "Agents can't see this chat yet."
+    extra_placeholder: "e.g. only the backend, open a PR when done"
+    action_default: action default
+    from_session: from session
+    other_distro: That folder is in a different WSL distro than the agent
+  panel:
+    empty: No agent runs yet. Hover a message and click the robot button.
+    running: Running
+    show: Show
   settings:
     note: "Agents get the message, its sender and up to 20 earlier messages. Nothing is sent to Teams without you."
     on_this_computer: ON THIS COMPUTER
@@ -680,6 +698,16 @@ agents:
     new_action: New action
     custom_agent: Custom agent
     unknown_agent: Unknown agent
+  run:
+    open_session: Open session
+    log: Log
+    failed: Failed
+    stopped: Stopped
+    no_output: No output
+    no_steps: No steps yet
+  toast:
+    open_chat: Open chat
+    review: Review
 auth:
   sign_in: Sign in
   splash:
@@ -705,12 +733,23 @@ auth:
     personal_account_unsupported: Personal Microsoft accounts are not supported yet. Sign in with a work or school account. The app checks again once a minute.
     live_unavailable: Live updates unavailable
     last_synced: "Last synced %{time}"
+  email_prompt:
+    title: Sign in to Teams
+    hint: Enter your email so the app can tell a work or school account from a personal one.
+    placeholder: Email address
+    continue: Continue
+    checking: Checking…
 shell:
   settings_and_more: Settings and more
+  search_hint: Search chats, people and channels
+  restart_to_update: Restart to update
+  restarting: Restarting...
 status_menu:
   guest_org: "%{name} (Guest)"
+  org_sign_in: There was a problem with this organization. Switch to learn more.
   view_account: View account
   sign_out: "Sign out"
+  switch_account: Switch account
   set_status_message: Set status message
   resume_notifications: Resume notifications
   chat_list: Chat list
@@ -782,6 +821,11 @@ sidebar:
     mentions_empty: "No mentions yet. When someone @mentions you, it shows up here."
     drafts_empty: No drafts. Messages you start and do not send show up here.
     saved_empty: No saved messages. Use Save message in the ... menu of a message.
+  favorites: Favorites
+  other_chats: Other chats
+  empty_folder: Empty. Drag chats here.
+  message_deleted: Message deleted
+  chat_message_deleted: This message was deleted
 shortcuts:
   title: Keyboard shortcuts
   group:
@@ -826,3 +870,88 @@ text_viewer:
   open_in_browser: Open in browser
   cant_preview: This file can't be previewed.
   failed: "Could not load the file: %{detail}"
+video_viewer:
+  open_externally: Open externally
+  full_screen: "Full screen (F11)"
+  close: "Close (Esc)"
+  play: "Play (Space)"
+  pause: "Pause (Space)"
+  replay: "Replay (Space)"
+  mute: "Mute (M)"
+  unmute: "Unmute (M)"
+  failed: "Could not play the video: %{detail}"
+group_picture:
+  change_picture: Change picture
+  wrong_type: Choose a PNG or JPEG picture.
+  too_large: Choose a picture smaller than 4 MB.
+  unreadable: "This picture can't be used. Choose another one."
+  in_flight: The group picture is still being changed. Try again in a moment.
+translation:
+  translate: Translate
+  never: "Never translate %{language}"
+  working: Translating...
+  failed: "Couldn't translate."
+  showing_original: Showing original
+  translated_from: "Translated from %{language}"
+  translated: Translated
+  see_translation: See translation
+  see_original: See original
+conversation:
+  tab:
+    posts: Posts
+    shared: Shared
+    chat: Chat
+    recap: Recap
+  details:
+    open_channel: Open channel details
+    close_channel: Close channel details
+    open_chat: Open chat details
+    close_chat: Close chat details
+    in_this_chat: In this chat
+    people: People
+    pinned: Pinned
+    see_all: See all
+    see_all_pinned: See all pinned posts
+    see_all_shared: See all shared files
+    see_all_people: See everyone in this chat
+    back: Back
+    pinned_post: Pinned post
+  header:
+    back_to_channel: Back to channel
+    conversation: Conversation
+    not_up_to_date: Not up to date
+    loading_message: Loading message ...
+    taking_longer: Taking longer than usual ...
+    loading_messages: Loading messages ...
+  pin:
+    fallback: Pinned message
+    unpin_for_everyone: Unpin for everyone
+    position: "%{position} of %{total}"
+  deleted_tombstone: This message has been deleted.
+  undo_delete: Undo
+  older_failed: Could not load older messages
+proposal:
+  send_and_allow: Send and allow for
+  free_writing: "%{agent} writes here without review until %{time}"
+  just_now: just now
+  minutes_ago: "%{count} min ago"
+  hours_ago: "%{count} h ago"
+  days_ago: "%{count} d ago"
+  proposes_post: "%{agent} proposes a post"
+  proposes_reply: "%{agent} proposes a reply"
+  outdated: "%{agent}'s reply is outdated - you answered at %{time}"
+  could_not_send: "Could not send - %{reason}"
+  mentions: "Mentions: %{names}"
+  edit: Edit
+  discard: Discard
+composer:
+  placeholder: Type a message
+  message_to: "Message %{name}"
+  reply_in_thread: Reply in thread
+typing:
+  one_on_one: typing...
+  named: "%{name} is typing..."
+  many: "%{count} people are typing..."
+  tooltip_one: "%{name} is typing"
+  tooltip_two: "%{first} and %{second} are typing"
+  tooltip_many: Typing

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use app_base::account_context::TeamsContext;
@@ -84,8 +85,16 @@ pub enum BackendEvent {
     /// Microsoft refused the open guest org's tokens while the home org still signs in.
     GuestOrgRefused(String),
     OrgMessage(crate::org_watch::OrgMessage),
+    /// Another org refuses to renew its session (`needed`), or works again.
+    OrgSignIn {
+        org_id: String,
+        needed: bool,
+    },
     /// Work path refused a personal MSA; the UI should relaunch into the personal profile.
     SwitchToPersonal,
+    /// Work path refused a consumer token once; the UI should relaunch the work window with
+    /// OS single sign-on off, so the account picker shows (issue #350).
+    RetryWithoutOsSso,
     /// The personal Teams Free session, once connected, so the outbox can send through it.
     PersonalSession(Session),
 }
@@ -115,7 +124,9 @@ impl BackendEvent {
             BackendEvent::Orgs(_) => "Orgs".into(),
             BackendEvent::GuestOrgRefused(_) => "GuestOrgRefused".into(),
             BackendEvent::OrgMessage(_) => "OrgMessage".into(),
+            BackendEvent::OrgSignIn { .. } => "OrgSignIn".into(),
             BackendEvent::SwitchToPersonal => "SwitchToPersonal".into(),
+            BackendEvent::RetryWithoutOsSso => "RetryWithoutOsSso".into(),
             BackendEvent::PersonalSession(_) => "PersonalSession".into(),
         }
     }
@@ -152,11 +163,74 @@ pub fn classify_core_error(error: &teams_core::Error) -> ConnectionState {
     }
 }
 
+/// What to do when the work path is served a consumer token (a personal MSA signed in).
+///
+/// First time, the Windows account may have signed in silently through OS single sign-on:
+/// mark it and relaunch the work window without SSO, so Microsoft's account picker shows
+/// (issue #350). If the picker is already behind us, the user chose the personal account:
+/// follow it into the personal path as before.
+async fn refuse_consumer_token(events: &EventSender) {
+    // One decision per process: the sync and realtime loops can refuse at the same time, and a
+    // second look at the marker (already written) would wrongly adopt the personal context.
+    if CONSUMER_REFUSAL_HANDLED.set(()).is_ok() {
+        match consumer_refusal(app_base::account_context::os_sso_refused()) {
+            ConsumerRefusal::FollowPersonal => {
+                app_base::account_context::adopt_personal("");
+                let _ = events.send(BackendEvent::SwitchToPersonal);
+            }
+            ConsumerRefusal::RetryWithoutOsSso
+                if app_base::account_context::mark_os_sso_refused() =>
+            {
+                let _ = events.send(BackendEvent::RetryWithoutOsSso);
+            }
+            // No marker on disk: a retry would repeat on every start, so follow the account.
+            ConsumerRefusal::RetryWithoutOsSso => {
+                app_base::account_context::adopt_personal("");
+                let _ = events.send(BackendEvent::SwitchToPersonal);
+            }
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
+static CONSUMER_REFUSAL_HANDLED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ConsumerRefusal {
+    /// OS single sign-on may have picked the Windows account: show the account picker.
+    RetryWithoutOsSso,
+    /// The picker is behind us: the user chose the personal account.
+    FollowPersonal,
+}
+
+fn consumer_refusal(os_sso_refused: bool) -> ConsumerRefusal {
+    // Only Windows reads the marker: the Linux/macOS browser sign-in already follows the
+    // account, so a retry would change nothing there.
+    if cfg!(windows) && !os_sso_refused {
+        ConsumerRefusal::RetryWithoutOsSso
+    } else {
+        ConsumerRefusal::FollowPersonal
+    }
+}
+
 /// How long to wait before the next connect or refresh after `state`.
 fn retry_after(state: &ConnectionState) -> Duration {
     match state {
         ConnectionState::UnsupportedAccount => UNSUPPORTED_RETRY,
         _ => CONNECT_RETRY,
+    }
+}
+
+pub(crate) fn live_start_refused(error: &chatsvc::Error) -> bool {
+    matches!(error, chatsvc::Error::Session(inner) if inner.refresh_refused())
+}
+
+/// What a sync that worked says about the connection: online, unless live updates are refused.
+fn connection_after_sync(live_refused: bool) -> ConnectionState {
+    if live_refused {
+        ConnectionState::LoginRequired
+    } else {
+        ConnectionState::Online
     }
 }
 
@@ -256,10 +330,7 @@ async fn supervise(
                 let wait = retry_after(&state);
                 let _ = events.send(BackendEvent::Connection(state));
                 if switch {
-                    // Persist personal context so the next process starts teams.live.com.
-                    app_base::account_context::adopt_personal("");
-                    let _ = events.send(BackendEvent::SwitchToPersonal);
-                    std::future::pending::<()>().await;
+                    refuse_consumer_token(&events).await;
                 }
                 // UnsupportedAccount waits a minute: no sign-in loop, and a work account in the same browser is picked up.
                 tokio::time::sleep(wait).await;
@@ -308,6 +379,7 @@ async fn supervise(
     let link = presence_link::start(&session, activity.clone(), resend.clone());
     let live_retry = Arc::new(Notify::new());
     let _ = events.send(BackendEvent::LiveRetry(live_retry.clone()));
+    let live_refused = Arc::new(AtomicBool::new(false));
     tokio::spawn(realtime_loop(
         session.clone(),
         engine.clone(),
@@ -317,13 +389,14 @@ async fn supervise(
         resend,
         link,
         live_retry,
+        live_refused.clone(),
     ));
     // A guest has no mailbox in the org it visits, so Outlook is read from the home tenant.
     let open_guest = guest_tenant.map(|tenant| (tenant, home.clone()));
     tokio::spawn(calendar_loop(home, store.clone(), events.clone()));
     tokio::spawn(pins_loop(session, events.clone()));
     tokio::spawn(presence_resubscribe_loop(engine.clone()));
-    refresh_loop(engine, events, nudges, open_guest).await;
+    refresh_loop(engine, events, nudges, open_guest, live_refused).await;
 }
 
 /// Gives the MSAL cache key an expiry once the page is signed in, so the next start can read the
@@ -429,6 +502,7 @@ async fn refresh_loop(
     events: EventSender,
     mut nudges: mpsc::UnboundedReceiver<()>,
     open_guest: Option<(String, Session)>,
+    live_refused: Arc<AtomicBool>,
 ) {
     let mut interval = tokio::time::interval(REFRESH_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -451,7 +525,12 @@ async fn refresh_loop(
                     tokio::spawn(async move { engine.heal_all_forwards(FORWARD_HEAL_PAUSE).await });
                 }
                 // Sidebar success proves the session works; folders can stall on a token wait and must not hold the banner.
-                let _ = events.send(BackendEvent::Connection(ConnectionState::Online));
+                // Not while live updates are refused: chats can still load on access tokens that
+                // have not expired yet, and calling that online would hide the sign-in the session
+                // needs.
+                let _ = events.send(BackendEvent::Connection(connection_after_sync(
+                    live_refused.load(Ordering::SeqCst),
+                )));
                 let _ = events.send(BackendEvent::Synced(Utc::now()));
                 if let Err(error) = engine.refresh_folders().await {
                     crate::diagnostics::record(format!(
@@ -475,9 +554,7 @@ async fn refresh_loop(
                 let wait = retry_after(&state);
                 let _ = events.send(BackendEvent::Connection(state));
                 if switch {
-                    app_base::account_context::adopt_personal("");
-                    let _ = events.send(BackendEvent::SwitchToPersonal);
-                    std::future::pending::<()>().await;
+                    refuse_consumer_token(&events).await;
                 }
                 tokio::time::sleep(wait).await;
             }
@@ -494,6 +571,7 @@ async fn realtime_loop(
     resend: Arc<Notify>,
     link: mpsc::UnboundedSender<LinkSignal>,
     live_retry: Arc<Notify>,
+    live_refused: Arc<AtomicBool>,
 ) {
     loop {
         let _ = events.send(BackendEvent::Live(LiveState::Connecting));
@@ -504,6 +582,10 @@ async fn realtime_loop(
         };
         match Realtime::start_with(&session, config).await {
             Ok(mut realtime) => {
+                // Signed in again: sync now, so the app shows itself online without waiting.
+                if live_refused.swap(false, Ordering::SeqCst) {
+                    let _ = nudge.send(());
+                }
                 loop {
                     let event = tokio::select! {
                         event = realtime.recv() => event,
@@ -582,15 +664,20 @@ async fn realtime_loop(
             }
             Err(error) => {
                 crate::diagnostics::record(format!("live: start failed: {error}"));
+                // Microsoft refused the session's renewal: retrying every few seconds cannot heal
+                // it, a sign-in can, so the app asks for one (#297). A guest org's refusal has its
+                // own path in the sync loop. Any other failure clears the mark.
+                let refused = session.tenant().is_none() && live_start_refused(&error);
+                live_refused.store(refused, Ordering::SeqCst);
+                if refused {
+                    let _ = events.send(BackendEvent::Connection(ConnectionState::LoginRequired));
+                }
                 if session::is_consumer_token_refused(&error.to_string()) {
                     let _ = events.send(BackendEvent::Connection(
                         ConnectionState::UnsupportedAccount,
                     ));
-                    // Persist personal context so the next process starts teams.live.com.
-                    app_base::account_context::adopt_personal("");
-                    let _ = events.send(BackendEvent::SwitchToPersonal);
                     // The work path cannot recover while this account stays signed in.
-                    std::future::pending::<()>().await;
+                    refuse_consumer_token(&events).await;
                 }
                 let _ = events.send(BackendEvent::Live(LiveState::Failed));
                 let _ = link.send(LinkSignal::Disconnected);
@@ -840,6 +927,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refused_live_start_asks_for_sign_in_until_live_works_again() {
+        let refused = chatsvc::Error::Session(session::Error::NoFreshToken {
+            scope: "s".into(),
+            detail:
+                " (token refresh failed in teams: interaction_required: the refresh token expired)"
+                    .into(),
+        });
+        assert!(live_start_refused(&refused));
+        let waiting = chatsvc::Error::Session(session::Error::NoFreshToken {
+            scope: "s".into(),
+            detail: " [teams: https://teams.cloud.microsoft/]".into(),
+        });
+        assert!(!live_start_refused(&waiting));
+        assert!(!live_start_refused(&chatsvc::Error::UnexpectedAnswer(
+            "x".into()
+        )));
+        assert_eq!(connection_after_sync(true), ConnectionState::LoginRequired);
+        assert_eq!(connection_after_sync(false), ConnectionState::Online);
+    }
+
+    #[test]
     fn arrival_previews_warm_only_a_bounded_set_of_teams_pictures() {
         let host = "https://eu-api.asm.skype.com/v1/objects";
         let mut html = format!(
@@ -979,6 +1087,15 @@ mod tests {
             retry_after(&ConnectionState::Failed("down".into())),
             Duration::from_secs(8)
         );
+    }
+
+    #[test]
+    fn a_refused_consumer_token_follows_the_account_once_os_sso_was_retried() {
+        assert_eq!(consumer_refusal(true), ConsumerRefusal::FollowPersonal);
+        #[cfg(windows)]
+        assert_eq!(consumer_refusal(false), ConsumerRefusal::RetryWithoutOsSso);
+        #[cfg(not(windows))]
+        assert_eq!(consumer_refusal(false), ConsumerRefusal::FollowPersonal);
     }
 
     #[test]

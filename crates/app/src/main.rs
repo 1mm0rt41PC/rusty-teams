@@ -28,7 +28,9 @@ pub mod notify;
 mod quit;
 mod settings;
 mod sign_out;
+mod video_player;
 mod views;
+mod window_corners;
 mod window_placement;
 
 pub use state::*;
@@ -160,11 +162,32 @@ fn data_path(name: &str) -> PathBuf {
         .unwrap_or_else(|| PathBuf::from(name))
 }
 
+/// Drops the work WebView2 profile once, so Microsoft's account picker shows after a refused
+/// consumer token. The previous process may hold it a moment longer, hence the retries.
+#[cfg(windows)]
+fn drop_work_profile() {
+    let folder = data_path(WEBVIEW_FOLDER);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while folder.exists() && std::time::Instant::now() < deadline {
+        if std::fs::remove_dir_all(&folder).is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if folder.exists() {
+        app_base::diagnostics::record("os sso: the work profile could not be removed");
+    } else {
+        // Keep OS SSO off, but do not drop a fresh sign-in on every later start.
+        app_base::account_context::mark_os_sso_profile_dropped();
+    }
+}
+
 fn transport(
     endpoint: Option<&str>,
     database: Option<&std::path::Path>,
     account: &app_base::account_context::AccountContext,
     #[cfg(windows)] sign_in_title: String,
+    #[cfg(windows)] os_sso: bool,
     #[cfg(not(windows))] store: &Arc<Store>,
 ) -> Arc<dyn session::Transport> {
     #[cfg(windows)]
@@ -177,9 +200,10 @@ fn transport(
             Some(directory) => directory.join(webview_folder),
             None => data_path(webview_folder),
         };
-        inline_video::configure(user_data_folder.clone());
+        inline_video::configure(user_data_folder.clone(), os_sso);
         let transport = webview::start(webview::HostConfig {
             user_data_folder,
+            os_sso,
             window_title: sign_in_title,
             log: |line| app_base::diagnostics::record(line),
             apps: match account.context {
@@ -233,6 +257,7 @@ fn open_store(path: &std::path::Path) -> Store {
 }
 
 fn main() {
+    video_player::prepare_locale();
     let arguments = match parse_arguments(std::env::args().skip(1)) {
         Ok(arguments) => arguments,
         Err(error) => {
@@ -246,6 +271,11 @@ fn main() {
         eprintln!("{error}");
         std::process::exit(2);
     }
+    let folder_move = (!arguments.demo
+        && arguments.database.is_none()
+        && std::env::var_os(updater::RELAUNCH_ENV).is_none()
+        && !single_instance::is_running(&store::account::scoped(SINGLE_INSTANCE_NAME)))
+    .then(store::account::move_legacy_folders);
     session::ensure_crypto_provider();
     app_base::version::set_build_version(VERSION_MARKER.trim_start_matches("teams-build:"));
     if let Some(key) = option_env!("TEAMS_RELEASE_PUBLIC_KEY").filter(|key| !key.is_empty())
@@ -268,6 +298,9 @@ fn main() {
             .unwrap_or_else(|| data_path(diagnostics::DIAGNOSTICS_FILE)),
     );
     let _ = diagnostics::enable_from_override();
+    if let Some(Err(error)) = folder_move {
+        diagnostics::record(format!("data folder: {error}"));
+    }
     store::report_slow_locks_to(|message| diagnostics::record(message));
     #[cfg(target_os = "linux")]
     app_base::linux_fonts::hide_system_color_emoji();
@@ -324,17 +357,37 @@ fn main() {
             }
         }
     };
+    // A refused consumer token on the work path left the Windows account signed in the work
+    // profile. Start without OS single sign-on and drop that profile once, so Microsoft's
+    // account picker shows instead of the same silent sign-in (issue #350). The personal path
+    // keeps both: there the personal account is the point.
+    #[cfg(windows)]
+    let os_sso = arguments.demo
+        || account.context == app_base::account_context::TeamsContext::Personal
+        || !app_base::account_context::os_sso_refused();
+    #[cfg(windows)]
+    if !arguments.demo
+        && arguments.database.is_none()
+        && arguments.endpoint.is_none()
+        && !os_sso
+        && account.context == app_base::account_context::TeamsContext::Work
+        && !app_base::account_context::os_sso_profile_dropped()
+    {
+        drop_work_profile();
+    }
     let mode = Mode {
         demo: arguments.demo,
         read_only: arguments.read_only,
         demo_sync: arguments.demo_sync,
         context: account.context,
         needs_email_prompt,
+        demo_downloads: true,
     };
     #[cfg(windows)]
     if arguments.demo {
         inline_video::configure(
             std::env::temp_dir().join(&*store::account::scoped(DEMO_WEBVIEW_FOLDER)),
+            true,
         );
     }
     let orgs = if arguments.demo
@@ -415,6 +468,7 @@ fn main() {
             arguments.database.as_deref(),
             &account,
             sign_in_title.clone(),
+            os_sso,
         );
         #[cfg(not(windows))]
         let transport = transport(
@@ -445,7 +499,11 @@ fn main() {
     });
 
     let startup_zoom = appearance::load(&store).zoom;
-    let platform = zoom::wrap(gpui_kit::platform::current_platform(false), startup_zoom);
+    let platform = zoom::wrap(
+        gpui_kit::platform::current_platform(false),
+        startup_zoom,
+        ::store::account::scoped(LINUX_APP_ID).into_owned(),
+    );
     let mut application = Application::with_platform(platform);
     if let Ok(http_client) = reqwest_client::ReqwestClient::user_agent(HTTP_USER_AGENT) {
         application = application.with_http_client(Arc::new(http_client));
@@ -487,6 +545,14 @@ fn main() {
             if !mode.demo {
                 active_appearance::show_app_icon_on_desktop(cx);
             }
+            // Linux desktops round their windows; the frame here is drawn by the app.
+            #[cfg(target_os = "linux")]
+            cx.set_global(gpui_kit::component::WindowCornerRadius(px(
+                window_corners::window_corner_radius(),
+            )));
+            // Window buttons draw their glyphs at the icon theme's weight, read in the background.
+            #[cfg(target_os = "linux")]
+            gpui_kit::component::preload_window_controls();
             active_locale::install(&store, cx);
             theme::apply(cx);
             #[cfg(target_os = "macos")]

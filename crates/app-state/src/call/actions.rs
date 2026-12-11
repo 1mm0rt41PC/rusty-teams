@@ -405,6 +405,7 @@ impl AppState {
         }
         self.apply_recording_rights();
         self.follow_call(call_id, updates, report, cx);
+        self.follow_system_mic(cx);
         cx.emit(AppEvent::Call);
         cx.notify();
     }
@@ -612,6 +613,9 @@ impl AppState {
             self.apply_held_call_update(update, cx);
             return;
         }
+        if matches!(update, CallUpdate::Muted(false)) {
+            self.system_mic_saw_unmute();
+        }
         let media = self.call_media.clone();
         let mic_level = self.call_mic_level.clone();
         let Some(call) = self.call.as_mut().filter(|call| call.id == call_id) else {
@@ -767,11 +771,15 @@ impl AppState {
         if let Some(thread) = call.chat_thread() {
             crate::agent_api::clear_captions(thread, cx);
         }
+        // A drag that was still going when the call ended never saw its
+        // mouse-up.
+        self.save_call_side_panel_width();
         self.call = None;
         self.transcript_panel = None;
         if back_to_held {
             self.call = self.held_call.take();
         }
+        self.stop_system_mic();
         match (next_move, end_screen) {
             (Some(next_move), _) => self.join_moved_call(next_move, cx),
             (None, Some(end_screen)) => self.call_end = Some(end_screen),
@@ -2698,6 +2706,56 @@ mod tests {
             Some(CallCommand::SetCaptionLanguage("fr-FR".into()))
         );
         assert_eq!(control.try_recv_command(), None);
+    }
+
+    #[gpui_kit::test]
+    fn a_dragged_side_panel_width_reaches_the_call_and_is_stored_when_the_drag_ends(
+        cx: &mut TestAppContext,
+    ) {
+        let (app, _control) = app_with_commands(cx, live_meeting(false), None);
+        let stored = |cx: &mut TestAppContext| {
+            cx.update(|cx| ViewSettings::load(&app.read(cx).store).side_panel_width)
+        };
+        let set = |cx: &mut TestAppContext, width: f32| {
+            cx.update(|cx| app.update(cx, |state, cx| state.set_call_side_panel_width(width, cx)))
+        };
+        let save = |cx: &mut TestAppContext| {
+            cx.update(|cx| app.update(cx, |state, _| state.save_call_side_panel_width()))
+        };
+        set(cx, 450.4);
+        let view = cx.update(|cx| app.read(cx).call.as_ref().unwrap().model.view);
+        assert_eq!(view.side_panel_width, 450);
+        assert_eq!(stored(cx), 320);
+        save(cx);
+        assert_eq!(stored(cx), 450);
+        set(cx, 100.);
+        save(cx);
+        assert_eq!(stored(cx), 320);
+        set(cx, 512.);
+        assert_eq!(stored(cx), 320);
+        save(cx);
+        assert_eq!(stored(cx), 512);
+        assert_eq!(cx.update(|cx| app.read(cx).call_view.side_panel_width), 512);
+    }
+
+    #[gpui_kit::test]
+    fn a_side_panel_width_dragged_when_the_call_ends_is_still_stored(cx: &mut TestAppContext) {
+        let (app, _control) = app_with_commands(cx, live_meeting(false), None);
+        cx.update(|cx| {
+            app.update(cx, |state, cx| {
+                state.set_call_side_panel_width(480., cx);
+                state.apply_call_update(
+                    7,
+                    CallUpdate::State(CallState::Ended {
+                        reason: EndReason::LocalHangup,
+                    }),
+                    cx,
+                );
+                assert!(state.call.is_none());
+            })
+        });
+        let stored = cx.update(|cx| ViewSettings::load(&app.read(cx).store).side_panel_width);
+        assert_eq!(stored, 480);
     }
 
     #[gpui_kit::test]
