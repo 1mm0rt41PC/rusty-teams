@@ -434,7 +434,7 @@ async fn raw_status(addr: std::net::SocketAddr, host: &str, authorization: Optio
 }
 
 #[tokio::test]
-async fn lists_all_twenty_two_tools_and_marks_reads_read_only() {
+async fn lists_all_twenty_three_tools_and_marks_reads_read_only() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
     let tools = client.list_all_tools().await.unwrap();
@@ -477,6 +477,7 @@ async fn lists_all_twenty_two_tools_and_marks_reads_read_only() {
             "list_channels",
             "list_chats",
             "list_mail",
+            "list_mail_folder_paths",
             "list_mail_folders",
             "list_meetings",
             "move_mail",

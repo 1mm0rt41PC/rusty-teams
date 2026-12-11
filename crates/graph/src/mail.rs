@@ -50,6 +50,51 @@ impl Graph {
         Ok(json!({ "folders": reshape_folders(&body) }))
     }
 
+    /// Every mail folder, nested ones included, each with its full path
+    /// (`/Parent/Child/`), id and counts, sorted by path. One request per folder
+    /// that has children, so a deep tree is several round-trips.
+    pub async fn mail_folder_tree(&self) -> Result<Value> {
+        const SELECT: &str = "Id,DisplayName,TotalItemCount,UnreadItemCount,ChildFolderCount";
+        let mut out: Vec<Value> = Vec::new();
+        // Folders left to expand: (folder id, path prefix of its children). The
+        // root is `None`, whose children hang under "/".
+        let mut pending: Vec<(Option<String>, String)> = vec![(None, "/".to_owned())];
+        while let Some((parent, prefix)) = pending.pop() {
+            let url = match &parent {
+                None => format!("{API}/me/mailfolders?$top=100&$select={SELECT}"),
+                Some(id) => format!(
+                    "{API}/me/mailfolders/{}/childfolders?$top=100&$select={SELECT}",
+                    segment(id),
+                ),
+            };
+            let body = self.outlook_get(&url).await?;
+            for folder in items(&body) {
+                let name = folder
+                    .get("DisplayName")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let id = folder.get("Id").and_then(Value::as_str).unwrap_or("");
+                let path = format!("{prefix}{name}/");
+                out.push(json!({
+                    "id": id,
+                    "path": path,
+                    "total": folder.get("TotalItemCount").and_then(Value::as_i64),
+                    "unread": folder.get("UnreadItemCount").and_then(Value::as_i64),
+                }));
+                if folder
+                    .get("ChildFolderCount")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0)
+                    > 0
+                {
+                    pending.push((Some(id.to_owned()), path));
+                }
+            }
+        }
+        out.sort_by(|a, b| a["path"].as_str().cmp(&b["path"].as_str()));
+        Ok(json!({ "folders": out }))
+    }
+
     /// Newest-first message rows of one folder (a well-known name such as
     /// `inbox`/`archive`/`sentitems`, or a folder id from [`Graph::mail_folders`]).
     /// Summary only — no body; use [`Graph::get_mail`] for the full message.

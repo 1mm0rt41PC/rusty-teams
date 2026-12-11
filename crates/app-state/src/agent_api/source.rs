@@ -277,6 +277,15 @@ impl TeamsSource for AppSource {
         })
     }
 
+    fn mail_folder_tree(&self) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .mail_folder_tree()
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
     fn list_mail(&self, folder: String, top: u32) -> SourceFuture<'_, serde_json::Value> {
         Box::pin(async move {
             self.mail_graph()?

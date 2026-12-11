@@ -218,6 +218,10 @@ pub trait TeamsSource: Send + Sync + 'static {
         Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }
 
+    fn mail_folder_tree(&self) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
     fn list_mail(&self, _folder: String, _top: u32) -> SourceFuture<'_, serde_json::Value> {
         Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }

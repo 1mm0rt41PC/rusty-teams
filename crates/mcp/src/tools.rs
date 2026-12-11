@@ -1155,6 +1155,18 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
+        description = "List every mail folder including nested ones, each with its full path (like /Parent/Child/), id, total and unread counts, sorted by path. Use this when folders are nested; list_mail_folders returns only the top level. Needs the mail permission."
+    )]
+    async fn list_mail_folder_paths(&self) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folders = self.source.mail_folder_tree().await.map_err(failure)?;
+        Ok(render(folders))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
         description = "List the newest messages of one mail folder, newest first. Each row has id, subject, from, to, received (RFC 3339), is_read, has_attachments, preview and web_link - no body. Use get_mail for the full text. folder is a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id from list_mail_folders; default inbox. Needs the mail permission."
     )]
     async fn list_mail(
@@ -1176,7 +1188,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "Full-text search across the whole mailbox, every word a prefix match. Returns the same summary rows as list_mail (id, subject, from, to, received, is_read, has_attachments, preview, web_link), no body. Needs the mail permission."
+        description = "Full-text search across the whole mailbox, every word a prefix match. Scope a word to a field with a keyword prefix: from:alice@x.com, to:bob, subject:budget, received:2026-12-01, hasattachments:true (combine them, e.g. \"from:alice subject:invoice\"). Returns the same summary rows as list_mail (id, subject, from, to, received, is_read, has_attachments, preview, web_link), no body. Needs the mail permission."
     )]
     async fn search_mail(
         &self,

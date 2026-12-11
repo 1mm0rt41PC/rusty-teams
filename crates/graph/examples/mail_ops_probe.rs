@@ -42,6 +42,21 @@ async fn main() {
         Err(error) => println!("failed: {error}"),
     }
 
+    println!("\n== mail_folder_tree (full paths) ==");
+    match graph.mail_folder_tree().await {
+        Ok(value) => {
+            for folder in rows(&value, "folders") {
+                println!(
+                    "  {:<40} total={:<4} unread={}",
+                    folder["path"].as_str().unwrap_or("?"),
+                    folder["total"],
+                    folder["unread"],
+                );
+            }
+        }
+        Err(error) => println!("failed: {error}"),
+    }
+
     println!("\n== list_mail inbox (newest 10) ==");
     match graph.list_mail("inbox", 10).await {
         Ok(value) => {
