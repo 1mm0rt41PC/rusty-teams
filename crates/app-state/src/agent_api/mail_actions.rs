@@ -5,6 +5,7 @@ use mcp::{MailAction, MailOutcome, MailProposal, TeamsSource};
 
 use super::handle;
 use crate::app_state::AppHandle;
+use crate::notice::NoticeAction;
 
 pub fn unannounced<'a>(
     announced: &HashSet<String>,
@@ -25,10 +26,11 @@ pub fn announce(proposal: &MailProposal, cx: &mut App) {
         super::agent_label(proposal.agent.as_deref()),
         proposal.action.summary()
     );
+    let action = NoticeAction::new("Review", |state, cx| state.open_mail(cx));
     handle
         .0
         .clone()
-        .update(cx, |state, cx| state.raise_notice(text, None, cx));
+        .update(cx, |state, cx| state.raise_notice(text, Some(action), cx));
 }
 
 pub fn pending_mail(cx: &App) -> Vec<MailProposal> {
@@ -62,7 +64,10 @@ pub fn approve_mail(proposal_id: &str, cx: &mut App) {
     if !hub.policy().can_mail() {
         hub.resolve_mail(&proposal.id, MailOutcome::Failed);
         raise(
-            format!("Mail is off - {} was not carried out", proposal.action.summary()),
+            format!(
+                "Mail is off - {} was not carried out",
+                proposal.action.summary()
+            ),
             cx,
         );
         return;

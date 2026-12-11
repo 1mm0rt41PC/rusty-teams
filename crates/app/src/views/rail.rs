@@ -34,6 +34,10 @@ struct RailItem {
     shortcut_label: &'static str,
     icon: IconName,
     badge: RailBadge,
+    /// A distinct accent dot meaning "an agent is waiting for you here" (a
+    /// pending approval). Shown in addition to `badge`, so it does not hide an
+    /// unread count.
+    attention: bool,
 }
 
 fn count_badge_for(count: usize) -> RailBadge {
@@ -53,6 +57,8 @@ fn rail_items(
     calls: bool,
     mail_unread: Option<usize>,
     agents_running: Option<usize>,
+    mail_attention: bool,
+    calendar_attention: bool,
 ) -> Vec<RailItem> {
     let mut items = vec![
         RailItem {
@@ -61,6 +67,7 @@ fn rail_items(
             shortcut_label: "Open Activity",
             icon: IconName::Bell,
             badge: count_badge_for(activity_unread),
+            attention: false,
         },
         RailItem {
             tab: SidebarTab::Chats,
@@ -68,6 +75,7 @@ fn rail_items(
             shortcut_label: "Show Chats",
             icon: IconName::MessageSquare,
             badge: count_badge_for(unread_chats),
+            attention: false,
         },
         RailItem {
             tab: SidebarTab::Channels,
@@ -79,6 +87,7 @@ fn rail_items(
             } else {
                 RailBadge::None
             },
+            attention: false,
         },
         RailItem {
             tab: SidebarTab::Calendar,
@@ -86,6 +95,7 @@ fn rail_items(
             shortcut_label: "Open Calendar",
             icon: IconName::Calendar,
             badge: RailBadge::None,
+            attention: calendar_attention,
         },
         RailItem {
             tab: SidebarTab::Calls,
@@ -93,6 +103,7 @@ fn rail_items(
             shortcut_label: "Show Calls",
             icon: IconName::Phone,
             badge: RailBadge::None,
+            attention: false,
         },
     ];
     if !show_channels {
@@ -111,6 +122,7 @@ fn rail_items(
             shortcut_label: "Open Mail",
             icon: IconName::Mail,
             badge: count_badge_for(unread),
+            attention: mail_attention,
         });
     }
     if let Some(running) = agents_running {
@@ -120,6 +132,7 @@ fn rail_items(
             shortcut_label: "Open Agents",
             icon: IconName::Bot,
             badge: count_badge_for(running),
+            attention: false,
         });
     }
     items
@@ -182,7 +195,21 @@ fn item_element(item: &RailItem, active: bool) -> Stateful<Div> {
                 .child(item.label.clone()),
         )
         .children(badge(item.badge))
+        .when(item.attention, |el| el.child(attention_dot()))
         .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+}
+
+/// A small accent dot in the top-left corner of a rail icon, meaning an agent
+/// is waiting for the user there. Placed opposite the count/unread badge
+/// (top-right) so both can show at once.
+fn attention_dot() -> Div {
+    div()
+        .absolute()
+        .top(px(6.))
+        .left(px(4.))
+        .size(px(7.))
+        .rounded_full()
+        .bg(theme::accent())
 }
 
 impl RailView {
@@ -204,6 +231,9 @@ impl RailView {
         let runs = runs_handle(cx);
         if let Some(runs) = &runs {
             observations.push(cx.observe(runs, |_, _, cx| cx.notify()));
+        }
+        if let Some(api) = crate::agent_api::handle(cx) {
+            observations.push(cx.observe(&api, |_, _, cx| cx.notify()));
         }
         RailView {
             state,
@@ -291,6 +321,8 @@ impl Render for RailView {
         } else {
             None
         };
+        let mail_attention = !crate::agent_api::mail_actions::pending_mail(cx).is_empty();
+        let calendar_attention = !crate::agent_api::meetings::pending_meetings(cx).is_empty();
         let items = rail_items(
             activity_unread,
             unread_chats as usize,
@@ -300,6 +332,8 @@ impl Render for RailView {
             calls,
             mail_unread,
             agents,
+            mail_attention,
+            calendar_attention,
         );
         v_flex()
             .debug_selector(|| "shell/islands/rail".into())
@@ -325,10 +359,11 @@ mod tests {
     fn items_follow_the_spec_order() {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
-        let tabs: Vec<SidebarTab> = rail_items(0, 0, false, true, true, true, None, None)
-            .iter()
-            .map(|item| item.tab)
-            .collect();
+        let tabs: Vec<SidebarTab> =
+            rail_items(0, 0, false, true, true, true, None, None, false, false)
+                .iter()
+                .map(|item| item.tab)
+                .collect();
         assert_eq!(
             tabs,
             [
@@ -344,10 +379,11 @@ mod tests {
     #[test]
     fn personal_context_shows_only_activity_and_chats() {
         apply_locale("en");
-        let tabs: Vec<SidebarTab> = rail_items(0, 0, false, false, false, false, None, None)
-            .iter()
-            .map(|item| item.tab)
-            .collect();
+        let tabs: Vec<SidebarTab> =
+            rail_items(0, 0, false, false, false, false, None, None, false, false)
+                .iter()
+                .map(|item| item.tab)
+                .collect();
         assert_eq!(tabs, [SidebarTab::Activity, SidebarTab::Chats]);
     }
 
@@ -355,10 +391,11 @@ mod tests {
     fn calendar_is_left_out_when_unavailable() {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
-        let tabs: Vec<SidebarTab> = rail_items(0, 0, false, false, true, true, None, None)
-            .iter()
-            .map(|item| item.tab)
-            .collect();
+        let tabs: Vec<SidebarTab> =
+            rail_items(0, 0, false, false, true, true, None, None, false, false)
+                .iter()
+                .map(|item| item.tab)
+                .collect();
         assert!(!tabs.contains(&SidebarTab::Calendar));
         assert_eq!(tabs.len(), 4);
     }
@@ -368,16 +405,16 @@ mod tests {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
         assert_eq!(
-            rail_items(0, 0, false, true, true, true, None, None).len(),
+            rail_items(0, 0, false, true, true, true, None, None, false, false).len(),
             5
         );
-        let with_agents = rail_items(0, 0, false, true, true, true, None, Some(2));
+        let with_agents = rail_items(0, 0, false, true, true, true, None, Some(2), false, false);
         assert_eq!(with_agents.len(), 6);
         assert_eq!(with_agents[5].tab, SidebarTab::Agents);
         assert_eq!(with_agents[5].label, tr("rail.agents"));
         assert_eq!(with_agents[5].badge, RailBadge::Count(2));
         assert_eq!(
-            rail_items(0, 0, false, true, true, true, None, Some(0))[5].badge,
+            rail_items(0, 0, false, true, true, true, None, Some(0), false, false)[5].badge,
             RailBadge::None
         );
     }
@@ -386,13 +423,13 @@ mod tests {
     fn badges_follow_the_unread_inputs() {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
-        let items = rail_items(3, 5, true, true, true, true, None, None);
+        let items = rail_items(3, 5, true, true, true, true, None, None, false, false);
         assert_eq!(items[0].badge, RailBadge::Count(3));
         assert_eq!(items[1].badge, RailBadge::Count(5));
         assert_eq!(items[2].badge, RailBadge::Dot);
         assert_eq!(items[3].badge, RailBadge::None);
         assert_eq!(items[4].badge, RailBadge::None);
-        let quiet = rail_items(0, 0, false, true, true, true, None, None);
+        let quiet = rail_items(0, 0, false, true, true, true, None, None, false, false);
         assert!(quiet.iter().all(|item| item.badge == RailBadge::None));
         assert_eq!(count_badge_for(usize::MAX), RailBadge::Count(u32::MAX));
     }
@@ -405,7 +442,18 @@ mod tests {
     #[test]
     fn mail_sits_after_calls_and_before_agents_with_its_unread_count() {
         apply_locale("en");
-        let items = rail_items(0, 0, false, true, true, true, Some(12), Some(1));
+        let items = rail_items(
+            0,
+            0,
+            false,
+            true,
+            true,
+            true,
+            Some(12),
+            Some(1),
+            false,
+            false,
+        );
         let tabs: Vec<SidebarTab> = items.iter().map(|item| item.tab).collect();
         assert_eq!(
             tabs[4..],
@@ -415,7 +463,7 @@ mod tests {
         assert_eq!(items[5].badge, RailBadge::Count(12));
         assert_eq!(tooltip_text(&items[5]), "Mail");
         assert_eq!(
-            rail_items(0, 0, false, true, true, true, Some(0), None)[5].badge,
+            rail_items(0, 0, false, true, true, true, Some(0), None, false, false)[5].badge,
             RailBadge::None
         );
     }
@@ -425,7 +473,7 @@ mod tests {
     fn every_item_shows_its_shortcut_in_the_tooltip() {
         let _guard = crate::i18n::locale_test_lock();
         apply_locale("en");
-        let items = rail_items(0, 0, false, true, true, true, None, None);
+        let items = rail_items(0, 0, false, true, true, true, None, None, false, false);
         assert_eq!(tooltip_text(&items[0]), "Activity (Ctrl+1)");
         assert!(items.iter().all(|item| tooltip_text(item).ends_with(')')));
     }

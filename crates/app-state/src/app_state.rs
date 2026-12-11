@@ -120,6 +120,9 @@ pub enum AppEvent {
     Refresh,
     /// Mail button, inbox list, preview or full Outlook changed (`mail_*` fields).
     Mail,
+    /// Something asked the sidebar to open the Mail tab (e.g. the Review button
+    /// on a mail-proposal notice). The sidebar reacts with `show_mail`.
+    OpenMail,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

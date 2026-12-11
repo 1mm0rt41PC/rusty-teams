@@ -128,6 +128,13 @@ impl AppState {
         }
     }
 
+    /// Ask the sidebar to switch to the Mail tab. The tab itself is owned by
+    /// the sidebar view, so this only emits the event it reacts to; use it from
+    /// places that hold `AppState` but not the sidebar (e.g. a notice action).
+    pub fn open_mail(&mut self, cx: &mut Context<Self>) {
+        cx.emit(crate::app_state::AppEvent::OpenMail);
+    }
+
     /// Full Outlook showing `link`; `None` goes back to the native list and drops the web view.
     pub fn open_outlook(&mut self, link: Option<String>, cx: &mut Context<Self>) {
         if self.mail_outlook != link {
