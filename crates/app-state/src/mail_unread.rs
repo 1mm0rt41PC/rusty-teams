@@ -30,16 +30,17 @@ pub fn stored_mail_in_rail(store: &Store) -> bool {
     store.meta(META_MAIL_IN_RAIL).ok().flatten().as_deref() != Some("false")
 }
 
-/// Where the platform can embed Outlook, the button opens it in the app unless the user
-/// chose the browser; the page is then never loaded.
+/// The Outlook web view is off by default: the native inbox is the mail UI (and the only one
+/// Linux can show, as it has no embedded web view). Only where the platform can embed Outlook
+/// and the user turned this on does the button open it in the app instead of the native view.
 pub fn stored_mail_open_in_app(store: &Store) -> bool {
-    store.meta(META_MAIL_OPEN_IN_APP).ok().flatten().as_deref() != Some("false")
+    store.meta(META_MAIL_OPEN_IN_APP).ok().flatten().as_deref() == Some("true")
 }
 
-/// The native inbox list and preview are a debug view (Settings > Help), off by default:
-/// the Mail button opens Outlook on the web instead.
+/// The native inbox list and preview are the default mail view, on unless the user turned it
+/// off; it is a real Rust GUI, not a web view, so it works on every platform (see ADR 0040).
 pub fn stored_mail_native_view(store: &Store) -> bool {
-    store.meta(META_MAIL_NATIVE_VIEW).ok().flatten().as_deref() == Some("true")
+    store.meta(META_MAIL_NATIVE_VIEW).ok().flatten().as_deref() != Some("false")
 }
 
 pub fn initial_mail_unread(demo: bool) -> Option<u32> {
@@ -256,8 +257,10 @@ mod tests {
     }
 
     #[test]
-    fn mail_opens_in_the_app_until_the_browser_is_chosen() {
+    fn the_web_view_is_off_until_the_user_turns_it_on() {
         let store = Store::open_in_memory().unwrap();
+        assert!(!stored_mail_open_in_app(&store));
+        store.set_meta(META_MAIL_OPEN_IN_APP, "true").unwrap();
         assert!(stored_mail_open_in_app(&store));
         store.set_meta(META_MAIL_OPEN_IN_APP, "false").unwrap();
         assert!(!stored_mail_open_in_app(&store));
@@ -265,13 +268,13 @@ mod tests {
     }
 
     #[test]
-    fn the_native_mail_view_is_off_until_turned_on() {
+    fn the_native_mail_view_is_on_until_turned_off() {
         let store = Store::open_in_memory().unwrap();
-        assert!(!stored_mail_native_view(&store));
-        store.set_meta(META_MAIL_NATIVE_VIEW, "true").unwrap();
         assert!(stored_mail_native_view(&store));
         store.set_meta(META_MAIL_NATIVE_VIEW, "false").unwrap();
         assert!(!stored_mail_native_view(&store));
+        store.set_meta(META_MAIL_NATIVE_VIEW, "true").unwrap();
+        assert!(stored_mail_native_view(&store));
     }
 
     #[test]

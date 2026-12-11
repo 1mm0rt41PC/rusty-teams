@@ -52,5 +52,6 @@ Statuses: `proposed`, `accepted`, `superseded`.
 | [0037](0037-linux-call-follows-the-system-microphone-switch.md) | On Linux a call follows the system microphone switch |
 | [0038](0038-in-app-video-clips-use-libmpv.md) | In-app video clips use libmpv, loaded at runtime |
 | [0039](0039-mail-button-opens-outlook-on-the-web.md) | The Mail button opens Outlook on the web; the native inbox is a debug view |
+| [0040](0040-native-mail-view-is-the-default-and-mail-is-an-agent-surface.md) | The native mail view is the default, and mail is an agent (MCP) surface |
 
-Records `0001` to `0021` are the decisions already shipped. `0024` to `0039` are proposed. `0027` supersedes `0006`. `0032` replaces the "no rename" line of `0013`. `0001` follows Daniel's call-window note in `GUARDRAILS.md`. `0025` and `0031` are proposed for [#169](https://github.com/danieldaeschle/rusty-teams/issues/169).
+Records `0001` to `0021` are the decisions already shipped. `0024` to `0040` are proposed. `0027` supersedes `0006`. `0040` supersedes `0039`. `0032` replaces the "no rename" line of `0013`. `0001` follows Daniel's call-window note in `GUARDRAILS.md`. `0025` and `0031` are proposed for [#169](https://github.com/danieldaeschle/rusty-teams/issues/169).

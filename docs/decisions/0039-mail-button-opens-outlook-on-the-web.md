@@ -1,10 +1,10 @@
 ---
-status: proposed
+status: superseded
 date: 2026-12-08
-superseded-by:
+superseded-by: 0040
 ---
 
-# ADR 0032: The Mail button opens Outlook on the web; the native inbox is a debug view
+# ADR 0039: The Mail button opens Outlook on the web; the native inbox is a debug view
 
 ## Context
 
