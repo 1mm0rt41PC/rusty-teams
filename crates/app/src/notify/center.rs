@@ -2051,7 +2051,7 @@ impl NotificationCenter {
             self.raise_main_window(cx);
             self.app.update(cx, |state, cx| match target {
                 ProposalTarget::Mail => state.open_mail(cx),
-                ProposalTarget::Calendar => state.open_calendar(cx),
+                ProposalTarget::Calendar => state.reveal_calendar(cx),
             });
             return;
         }

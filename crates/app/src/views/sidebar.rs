@@ -455,6 +455,9 @@ impl SidebarView {
             if matches!(event, AppEvent::OpenMail) {
                 this.show_mail(cx);
             }
+            if matches!(event, AppEvent::OpenCalendar) {
+                this.show_calendar(cx);
+            }
             if matches!(event, AppEvent::Mail) {
                 let app = state.read(cx);
                 let (shown, in_app) = (app.mail_in_rail, app.mail_open_in_app);

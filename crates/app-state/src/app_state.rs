@@ -123,6 +123,10 @@ pub enum AppEvent {
     /// Something asked the sidebar to open the Mail tab (e.g. the Review button
     /// on a mail-proposal notice). The sidebar reacts with `show_mail`.
     OpenMail,
+    /// Something asked the sidebar to open the Calendar tab (e.g. the Review
+    /// button on a meeting-proposal notice). The sidebar reacts with
+    /// `show_calendar`, which also loads the week.
+    OpenCalendar,
 }
 
 #[derive(Debug, Clone, Copy, Default)]

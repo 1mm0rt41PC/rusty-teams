@@ -321,8 +321,13 @@ impl Render for RailView {
         } else {
             None
         };
-        let mail_attention = !crate::agent_api::mail_actions::pending_mail(cx).is_empty();
-        let calendar_attention = !crate::agent_api::meetings::pending_meetings(cx).is_empty();
+        // Only light the dot on an icon that is actually on the rail: when mail
+        // or the calendar is unavailable its item is dropped, so its pending
+        // proposals (if any) have nowhere to point.
+        let mail_attention =
+            mail_unread.is_some() && !crate::agent_api::mail_actions::pending_mail(cx).is_empty();
+        let calendar_attention =
+            calendar && !crate::agent_api::meetings::pending_meetings(cx).is_empty();
         let items = rail_items(
             activity_unread,
             unread_chats as usize,

@@ -99,6 +99,14 @@ impl AppState {
         self.load_calendar_week(cx);
     }
 
+    /// Ask the sidebar to switch to the Calendar tab. `open_calendar` only loads
+    /// the week; the tab itself is owned by the sidebar view, so this emits the
+    /// event it reacts to (with `show_calendar`). Use it from places that hold
+    /// `AppState` but not the sidebar (e.g. a notice action or a desktop toast).
+    pub fn reveal_calendar(&mut self, cx: &mut Context<Self>) {
+        cx.emit(crate::app_state::AppEvent::OpenCalendar);
+    }
+
     /// The user left the calendar section; stop refreshing its range.
     pub fn close_calendar(&mut self) {
         self.calendar_week.visible = false;
