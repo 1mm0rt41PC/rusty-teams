@@ -13,7 +13,7 @@ use gpui_kit::*;
 use mcp::install::{InstallReport, InstallState, Location, Target};
 use mcp::{Access, AgentPolicy};
 
-use super::rows::{ROW_INSET, caption, control_row, toggle_row};
+use super::rows::{ROW_INSET, caption, control_row, stacked_field, toggle_row};
 use crate::agent_api::{self, ServerStatus};
 use crate::app_state::AppState;
 use crate::data::is_one_on_one;
@@ -200,6 +200,8 @@ pub struct McpView {
     picker: Option<Scope>,
     port_input: Entity<InputState>,
     port_invalid: bool,
+    origins_input: Entity<InputState>,
+    origins_invalid: bool,
     search_input: Entity<InputState>,
     copied: Option<Copied>,
     install_states: Option<Vec<InstallState>>,
@@ -211,14 +213,21 @@ pub struct McpView {
 
 impl McpView {
     pub fn new(app: Entity<AppState>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let port = agent_api::policy(cx).port;
+        let policy = agent_api::policy(cx);
+        let port = policy.port;
         let port_input = cx.new(|cx| InputState::new(window, cx));
         port_input.update(cx, |input, cx| {
             input.set_value(port.to_string(), window, cx)
         });
+        let origins_value = policy.extra_origins.iter().cloned().collect::<Vec<_>>().join(", ");
+        let origins_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("http://127.0.0.1:8480")
+        });
+        origins_input.update(cx, |input, cx| input.set_value(origins_value, window, cx));
         let search_input = cx.new(|cx| InputState::new(window, cx).placeholder("Search"));
         let mut subscriptions = vec![
             cx.subscribe_in(&port_input, window, Self::on_port_event),
+            cx.subscribe_in(&origins_input, window, Self::on_origins_event),
             cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -233,6 +242,8 @@ impl McpView {
             picker: None,
             port_input,
             port_invalid: false,
+            origins_input,
+            origins_invalid: false,
             search_input,
             copied: None,
             install_states: None,
@@ -272,6 +283,38 @@ impl McpView {
             self.refresh_installs(cx);
         }
         self.refresh_wsl(cx);
+        cx.notify();
+    }
+
+    fn on_origins_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+            return;
+        }
+        let raw = input.read(cx).value().to_string();
+        let mut normalized = BTreeSet::new();
+        let mut valid = true;
+        for token in raw
+            .split([',', ';', ' ', '\t', '\n', '\r'])
+            .map(str::trim)
+            .filter(|token| !token.is_empty())
+        {
+            match mcp::normalize_loopback_origin(token) {
+                Some(origin) => {
+                    normalized.insert(origin);
+                }
+                None => valid = false,
+            }
+        }
+        self.origins_invalid = !valid;
+        if valid && normalized != agent_api::policy(cx).extra_origins {
+            agent_api::update_policy(cx, |policy| policy.extra_origins = normalized);
+        }
         cx.notify();
     }
 
@@ -617,6 +660,21 @@ impl McpView {
                 ],
                 cx,
             ))
+            .child(stacked_field(
+                "Allowed origins",
+                "Extra loopback origins a browser-based client may send, e.g. http://127.0.0.1:8480. Comma-separated; the server's own origin is always allowed.",
+                div().w_full().child(Input::new(&self.origins_input)),
+            ))
+            .when(self.origins_invalid, |tab| {
+                tab.child(
+                    div()
+                        .px(px(ROW_INSET))
+                        .pb(px(4.))
+                        .text_size(px(12.))
+                        .text_color(theme::red_soft())
+                        .child("Use http(s)://127.0.0.1:PORT or localhost:PORT. Nothing was saved."),
+                )
+            })
     }
 
     fn segmented(&self, scope: Scope, access: &Access, cx: &mut Context<Self>) -> Div {

@@ -14,6 +14,10 @@ const BEARER_PREFIX: &str = "Bearer ";
 pub struct AuthState {
     pub port: u16,
     pub token: String,
+    /// Extra loopback origins to accept besides the server's own, e.g. a
+    /// browser-based MCP client served from `http://127.0.0.1:8480`. The
+    /// policy keeps this loopback-only; see `AgentPolicy::extra_allowed_origins`.
+    pub extra_origins: Vec<String>,
 }
 
 impl AuthState {
@@ -28,6 +32,7 @@ impl AuthState {
         self.allowed_hosts()
             .into_iter()
             .map(|authority| format!("http://{authority}"))
+            .chain(self.extra_origins.iter().cloned())
             .collect()
     }
 
@@ -87,6 +92,7 @@ mod tests {
         AuthState {
             port: 47615,
             token: "secret".to_owned(),
+            extra_origins: Vec::new(),
         }
     }
 
@@ -131,6 +137,24 @@ mod tests {
         for (origin, allowed) in cases {
             let map = origin.map_or_else(HeaderMap::new, |value| headers(&[(ORIGIN, value)]));
             assert_eq!(auth().origin_allowed(&map), allowed, "{origin:?}");
+        }
+    }
+
+    #[test]
+    fn a_configured_extra_origin_is_allowed() {
+        let auth = AuthState {
+            port: 47615,
+            token: "secret".to_owned(),
+            extra_origins: vec!["http://127.0.0.1:8480".to_owned()],
+        };
+        let cases = [
+            ("http://127.0.0.1:8480", true),
+            ("http://127.0.0.1:47615", true),
+            ("http://127.0.0.1:9999", false),
+        ];
+        for (origin, allowed) in cases {
+            let map = headers(&[(ORIGIN, origin)]);
+            assert_eq!(auth.origin_allowed(&map), allowed, "{origin}");
         }
     }
 

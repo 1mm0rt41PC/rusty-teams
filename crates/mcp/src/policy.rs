@@ -18,6 +18,49 @@ fn default_review_tools() -> BTreeSet<String> {
     REVIEWABLE_TOOLS.iter().map(|tool| (*tool).to_owned()).collect()
 }
 
+/// Loopback hosts an extra MCP origin may use. A browser-based MCP client
+/// served from one of these on any port can be allowed to reach the server;
+/// any other host is rejected, so rmcp's DNS-rebinding guard stays intact.
+const LOOPBACK_ORIGIN_HOSTS: [&str; 3] = ["127.0.0.1", "localhost", "[::1]"];
+
+fn split_host_port(authority: &str) -> Option<(String, &str)> {
+    if let Some(rest) = authority.strip_prefix('[') {
+        // IPv6 literal, e.g. [::1]:8480
+        let (host, after) = rest.split_once(']')?;
+        let port = after.strip_prefix(':')?;
+        Some((format!("[{host}]"), port))
+    } else {
+        let (host, port) = authority.rsplit_once(':')?;
+        (!host.is_empty()).then(|| (host.to_owned(), port))
+    }
+}
+
+/// Normalize a user-entered origin to the canonical form an `Origin` header
+/// carries (`scheme://host:port`, lowercased, no trailing slash), returning
+/// `None` unless it is an `http`/`https` loopback origin with an explicit,
+/// non-zero port. Used both to validate the Settings field and, defensively,
+/// when the server builds its allow-list, so a non-loopback origin can never
+/// be honored even if it somehow reaches the stored set.
+pub fn normalize_loopback_origin(input: &str) -> Option<String> {
+    let trimmed = input.trim().trim_end_matches('/');
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    // No path, query, fragment or credentials: an Origin is host:port only.
+    if rest.contains(['/', '?', '#', '@']) {
+        return None;
+    }
+    let (host, port) = split_host_port(rest)?;
+    let host = host.to_ascii_lowercase();
+    if !LOOPBACK_ORIGIN_HOSTS.contains(&host.as_str()) {
+        return None;
+    }
+    let port: u16 = port.parse().ok().filter(|p| *p != 0)?;
+    Some(format!("{scheme}://{host}:{port}"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum Access {
     #[default]
@@ -59,6 +102,12 @@ pub struct AgentPolicy {
     /// Defaults to the mail writes, so enabling Mail does not let the agent
     /// send or move mail without a confirmation.
     pub review_tools: BTreeSet<String>,
+    /// Extra loopback origins the local server accepts besides its own
+    /// `http://127.0.0.1:{port}` / `http://localhost:{port}`. Lets a
+    /// browser-based MCP client served from another loopback port (say
+    /// `http://127.0.0.1:8480`) reach the server without weakening the
+    /// rebinding guard: only loopback origins are ever kept here.
+    pub extra_origins: BTreeSet<String>,
 }
 
 impl Default for AgentPolicy {
@@ -75,6 +124,7 @@ impl Default for AgentPolicy {
             meetings: false,
             mail: false,
             review_tools: default_review_tools(),
+            extra_origins: BTreeSet::new(),
         }
     }
 }
@@ -109,6 +159,16 @@ impl AgentPolicy {
     /// approve in the app rather than carried out at once.
     pub fn tool_needs_review(&self, tool: &str) -> bool {
         self.review_tools.contains(tool)
+    }
+
+    /// The configured extra origins, normalized and filtered to loopback only.
+    /// Defensive: even if the stored set holds a stale non-loopback entry, it
+    /// is dropped here so the server never advertises it.
+    pub fn extra_allowed_origins(&self) -> Vec<String> {
+        self.extra_origins
+            .iter()
+            .filter_map(|origin| normalize_loopback_origin(origin))
+            .collect()
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {
@@ -250,6 +310,8 @@ mod tests {
         assert!(policy.tool_needs_review(TOOL_SEND_MAIL));
         assert!(policy.tool_needs_review(TOOL_CREATE_DRAFT));
         assert!(policy.tool_needs_review(TOOL_MOVE_MAIL));
+        assert!(policy.extra_origins.is_empty());
+        assert!(policy.extra_allowed_origins().is_empty());
     }
 
     #[test]
@@ -261,6 +323,53 @@ mod tests {
         assert!(!policy.tool_needs_review("read_messages"));
         policy.review_tools.insert("read_messages".to_owned());
         assert!(policy.tool_needs_review("read_messages"));
+    }
+
+    #[test]
+    fn only_loopback_origins_with_a_port_are_accepted() {
+        let cases = [
+            ("http://127.0.0.1:8480", Some("http://127.0.0.1:8480")),
+            ("http://127.0.0.1:8480/", Some("http://127.0.0.1:8480")),
+            ("  HTTP://LocalHost:8480  ", Some("http://localhost:8480")),
+            ("https://127.0.0.1:443", Some("https://127.0.0.1:443")),
+            ("http://[::1]:8480", Some("http://[::1]:8480")),
+            // No port, so nothing to pin the client to.
+            ("http://127.0.0.1", None),
+            // Not loopback.
+            ("http://evil.example:8480", None),
+            ("http://10.0.0.5:8480", None),
+            // Not a bare origin.
+            ("http://127.0.0.1:8480/path", None),
+            ("http://user@127.0.0.1:8480", None),
+            // Bad scheme or port.
+            ("ftp://127.0.0.1:8480", None),
+            ("http://127.0.0.1:0", None),
+            ("http://127.0.0.1:not-a-port", None),
+            ("null", None),
+            ("", None),
+        ];
+        for (input, want) in cases {
+            assert_eq!(
+                normalize_loopback_origin(input).as_deref(),
+                want,
+                "{input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn extra_allowed_origins_drops_stale_non_loopback_entries() {
+        let policy = AgentPolicy {
+            extra_origins: ["http://127.0.0.1:8480", "http://evil.example:9000"]
+                .iter()
+                .map(|origin| (*origin).to_owned())
+                .collect(),
+            ..AgentPolicy::default()
+        };
+        assert_eq!(
+            policy.extra_allowed_origins(),
+            vec!["http://127.0.0.1:8480".to_owned()]
+        );
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub use hub::{
 };
 pub use policy::{
     Access, AgentPolicy, ConversationKind, DEFAULT_PORT, REVIEWABLE_TOOLS, TOOL_CREATE_DRAFT,
-    TOOL_MOVE_MAIL, TOOL_SEND_MAIL,
+    TOOL_MOVE_MAIL, TOOL_SEND_MAIL, normalize_loopback_origin,
 };
 pub use remote::{ListedTool, ToolSession};
 pub use server::{ServerError, ServerHandle, start};

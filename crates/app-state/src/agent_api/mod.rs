@@ -571,11 +571,19 @@ impl AgentApi {
     pub fn update_policy(&mut self, change: impl FnOnce(&mut AgentPolicy), cx: &mut Context<Self>) {
         let mut policy = self.hub.policy();
         let previous_port = policy.port;
+        let previous_origins = policy.extra_allowed_origins();
         change(&mut policy);
         let port_changed = policy.port != previous_port;
+        let origins_changed = policy.extra_allowed_origins() != previous_origins;
         mcp::save_policy(&self.store, &policy);
         self.hub.set_policy(policy);
         self.reconcile(cx);
+        // reconcile leaves a server already running on the right port in place,
+        // but a changed origin allow-list only takes effect on a fresh bind, so
+        // restart it ourselves when the port did not already force one.
+        if origins_changed && !port_changed && matches!(self.status, ServerStatus::Running(_)) {
+            self.start_server(cx);
+        }
         if port_changed {
             self.reinstall_agent_configs(cx);
         }
@@ -687,13 +695,15 @@ impl AgentApi {
         let generation = self.generation;
         let previous = self.server.take();
         let (hub, source, token) = (self.hub.clone(), self.source.clone(), self.token.clone());
-        let port = self.hub.policy().port;
+        let policy = self.hub.policy();
+        let port = policy.port;
+        let extra_origins = policy.extra_allowed_origins();
         self.status = ServerStatus::Starting;
         let receiver = runtime::spawn(async move {
             if let Some(previous) = previous {
                 previous.shutdown().await;
             }
-            mcp::start(hub, source, port, token).await
+            mcp::start(hub, source, port, token, extra_origins).await
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
