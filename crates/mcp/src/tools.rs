@@ -271,6 +271,22 @@ pub struct SendMailParams {
     pub body: String,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateDraftParams {
+    /// Recipient SMTP addresses. Optional: a draft can be left without recipients.
+    pub to: Option<Vec<String>>,
+    /// The subject line.
+    pub subject: String,
+    /// The plain-text body.
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateMailFolderParams {
+    /// Display name of the new top-level mail folder.
+    pub name: String,
+}
+
 #[derive(Serialize)]
 struct MessageView {
     message_id: String,
@@ -1242,6 +1258,53 @@ impl TeamsTools {
             .await
             .map_err(failure)?;
         Ok(render(json!({ "state": "sent" })))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject and body. The draft is not sent; move it with move_mail or let the user review and send it from Outlook. Needs the mail permission."
+    )]
+    async fn create_draft(
+        &self,
+        Parameters(params): Parameters<CreateDraftParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let recipients = match params.to {
+            Some(to) if !to.is_empty() => clean_recipients(&to)?,
+            _ => Vec::new(),
+        };
+        ensure_short(&[("subject", &params.subject)])?;
+        let draft = self
+            .source
+            .create_draft(recipients, params.subject, params.body)
+            .await
+            .map_err(failure)?;
+        Ok(render(draft))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Create a top-level mail folder and return its id and name, to file messages into with move_mail. Outlook refuses a name a sibling folder already has. Needs the mail permission."
+    )]
+    async fn create_mail_folder(
+        &self,
+        Parameters(params): Parameters<CreateMailFolderParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("name", &params.name)])?;
+        if params.name.trim().is_empty() {
+            return Err("name is empty".to_owned());
+        }
+        let folder = self
+            .source
+            .create_mail_folder(params.name)
+            .await
+            .map_err(failure)?;
+        Ok(render(folder))
     }
 
     fn store(&self) -> Result<Arc<Store>, String> {

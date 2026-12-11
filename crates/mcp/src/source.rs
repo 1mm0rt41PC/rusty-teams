@@ -237,4 +237,17 @@ pub trait TeamsSource: Send + Sync + 'static {
     fn send_mail(&self, _to: Vec<String>, _subject: String, _body: String) -> SourceFuture<'_, ()> {
         Box::pin(async { Err(SourceError::Unsupported("mail")) })
     }
+
+    fn create_draft(
+        &self,
+        _to: Vec<String>,
+        _subject: String,
+        _body: String,
+    ) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
+
+    fn create_mail_folder(&self, _name: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async { Err(SourceError::Unsupported("mail")) })
+    }
 }

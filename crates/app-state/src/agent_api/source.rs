@@ -321,6 +321,29 @@ impl TeamsSource for AppSource {
                 .map_err(|error| SourceError::Failed(error.to_string()))
         })
     }
+
+    fn create_draft(
+        &self,
+        to: Vec<String>,
+        subject: String,
+        body: String,
+    ) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .create_draft(&to, &subject, &body)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn create_mail_folder(&self, name: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .create_mail_folder(&name)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
 }
 
 async fn wait_for_image(events: &mut tokio::sync::broadcast::Receiver<CoreEvent>, key: &str) {
