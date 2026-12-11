@@ -93,9 +93,9 @@ settings:
     copy_button: Copy
     open_logs: Logs folder
     open_logs_detail: diagnostics.log and call dumps
-    mail_native_view: Debug Mail view
-    mail_native_view_on_detail: The Mail tab lists and previews the inbox natively - experimental
-    mail_native_view_off_detail: Off by default - the Mail button opens Outlook on the web
+    mail_native_view: Native Mail view
+    mail_native_view_on_detail: When the embedded Outlook is off, the Mail tab shows a native inbox list and preview
+    mail_native_view_off_detail: When the embedded Outlook is off, the Mail button opens Outlook on the web
   caption:
     system: SYSTEM
     browser: BROWSER
@@ -227,7 +227,7 @@ settings:
     mail_in_rail_detail_embedded: Unread count of Outlook. A click opens Outlook on the web in the app
     mail_in_rail_detail_browser: Unread count of Outlook. A click opens Outlook on the web in your browser
     mail_open_in_app: Open Mail in the app
-    mail_open_in_app_detail: Off opens Outlook in your browser and never loads it in the app
+    mail_open_in_app_detail: On, the Mail button opens the embedded Outlook here; off, it uses the native view
   notifications:
     flash_taskbar: Flash taskbar when notifications are received
     flash_taskbar_detail: "On new messages, until you open the window"

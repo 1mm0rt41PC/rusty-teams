@@ -93,9 +93,9 @@ settings:
     copy_button: Kopieren
     open_logs: Log-Ordner
     open_logs_detail: diagnostics.log und Anruf-Dumps
-    mail_native_view: Debug-Mailansicht
-    mail_native_view_on_detail: Der E-Mail-Tab listet den Posteingang nativ auf und zeigt Vorschauen - experimentell
-    mail_native_view_off_detail: Standardmässig aus - die E-Mail-Schaltfläche öffnet Outlook im Web
+    mail_native_view: Native Mailansicht
+    mail_native_view_on_detail: Wenn das eingebettete Outlook aus ist, zeigt der E-Mail-Tab eine native Posteingangsliste mit Vorschau
+    mail_native_view_off_detail: Wenn das eingebettete Outlook aus ist, öffnet die E-Mail-Schaltfläche Outlook im Web
   caption:
     system: SYSTEM
     browser: BROWSER
@@ -227,7 +227,7 @@ settings:
     mail_in_rail_detail_embedded: Ungelesene von Outlook. Ein Klick öffnet Outlook im Web in der App
     mail_in_rail_detail_browser: Ungelesene von Outlook. Ein Klick öffnet Outlook im Web im Browser
     mail_open_in_app: E-Mail in der App öffnen
-    mail_open_in_app_detail: Aus öffnet Outlook im Browser und lädt es nie in der App
+    mail_open_in_app_detail: Ein öffnet das eingebettete Outlook hier; aus nutzt die native Ansicht
   notifications:
     flash_taskbar: Taskleiste bei Benachrichtigungen blinken lassen
     flash_taskbar_detail: "Bei neuen Nachrichten, bis Sie das Fenster öffnen"

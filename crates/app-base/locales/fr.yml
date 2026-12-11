@@ -84,6 +84,9 @@ settings:
     copy_button: Copier
     open_logs: Dossier des journaux
     open_logs_detail: "diagnostics.log et vidages d'appel"
+    mail_native_view: Vue mail native
+    mail_native_view_on_detail: Quand Outlook intégré est désactivé, l'onglet Mail affiche une liste native de la boîte de réception avec aperçu
+    mail_native_view_off_detail: Quand Outlook intégré est désactivé, le bouton Mail ouvre Outlook sur le web
   caption:
     system: SYSTÈME
     browser: NAVIGATEUR
@@ -207,6 +210,11 @@ settings:
     behavior_auto: Traduire automatiquement tous les messages
     behavior_never: Ne jamais traduire
     never_translate: Ne jamais traduire les messages dans ces langues
+    mail_in_rail: Afficher Mail dans la barre d'applications
+    mail_in_rail_detail_embedded: Nombre de messages Outlook non lus. Un clic ouvre Outlook sur le web dans l'application
+    mail_in_rail_detail_browser: Nombre de messages Outlook non lus. Un clic ouvre Outlook sur le web dans votre navigateur
+    mail_open_in_app: Ouvrir Mail dans l'application
+    mail_open_in_app_detail: Activé, le bouton Mail ouvre Outlook intégré ici ; désactivé, il utilise la vue native
   notifications:
     flash_taskbar: Faire clignoter la barre des tâches à la réception de notifications
     flash_taskbar_detail: "Pour les nouveaux messages, jusqu'à ce que vous ouvriez la fenêtre"

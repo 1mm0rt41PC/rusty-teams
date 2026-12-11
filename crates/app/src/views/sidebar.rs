@@ -578,11 +578,10 @@ impl SidebarView {
     /// second click on Mail goes back to the list and closes Outlook.
     pub fn show_mail(&mut self, cx: &mut Context<Self>) {
         let app = self.state.read(cx);
-        if !app.mail_native_view {
-            if !super::mail_list::opens_in_app(app) {
-                app_base::open_link::open_url(cx, OUTLOOK_MAIL_URL);
-                return;
-            }
+        // The embedded Outlook web view takes precedence where the platform can show it
+        // (Windows) and the user kept it on. The native inbox is the fallback, and the only
+        // mail UI on platforms with no embedded web view (Linux, macOS) (see ADR 0040).
+        if super::mail_list::opens_in_app(app) {
             // Coming back keeps the page where the user left it.
             if app.mail_outlook.is_none() {
                 self.state.update(cx, |state, cx| {
@@ -590,6 +589,11 @@ impl SidebarView {
                 });
             }
             self.open_tab(SidebarTab::Mail, cx);
+            return;
+        }
+        if !app.mail_native_view {
+            // Neither the web view nor the native list: open Outlook in the browser.
+            app_base::open_link::open_url(cx, OUTLOOK_MAIL_URL);
             return;
         }
         if self.tab == SidebarTab::Mail && app.mail_outlook.is_some() {

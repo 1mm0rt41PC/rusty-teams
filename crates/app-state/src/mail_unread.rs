@@ -30,15 +30,16 @@ pub fn stored_mail_in_rail(store: &Store) -> bool {
     store.meta(META_MAIL_IN_RAIL).ok().flatten().as_deref() != Some("false")
 }
 
-/// The Outlook web view is off by default: the native inbox is the mail UI (and the only one
-/// Linux can show, as it has no embedded web view). Only where the platform can embed Outlook
-/// and the user turned this on does the button open it in the app instead of the native view.
+/// On unless the user turned it off: where the platform can embed Outlook (Windows), the Mail
+/// button opens the web view, which takes precedence over the native list. Off, or on a platform
+/// with no embedded web view (Linux, macOS), the native inbox is used instead (see ADR 0040).
 pub fn stored_mail_open_in_app(store: &Store) -> bool {
-    store.meta(META_MAIL_OPEN_IN_APP).ok().flatten().as_deref() == Some("true")
+    store.meta(META_MAIL_OPEN_IN_APP).ok().flatten().as_deref() != Some("false")
 }
 
-/// The native inbox list and preview are the default mail view, on unless the user turned it
-/// off; it is a real Rust GUI, not a web view, so it works on every platform (see ADR 0040).
+/// The native inbox list and preview, on unless the user turned it off; it is a real Rust GUI,
+/// not a web view, so it works on every platform and is the fallback when the embedded Outlook
+/// web view is off or unavailable (see ADR 0040).
 pub fn stored_mail_native_view(store: &Store) -> bool {
     store.meta(META_MAIL_NATIVE_VIEW).ok().flatten().as_deref() != Some("false")
 }
@@ -257,13 +258,13 @@ mod tests {
     }
 
     #[test]
-    fn the_web_view_is_off_until_the_user_turns_it_on() {
+    fn the_web_view_is_on_until_the_user_turns_it_off() {
         let store = Store::open_in_memory().unwrap();
-        assert!(!stored_mail_open_in_app(&store));
-        store.set_meta(META_MAIL_OPEN_IN_APP, "true").unwrap();
         assert!(stored_mail_open_in_app(&store));
         store.set_meta(META_MAIL_OPEN_IN_APP, "false").unwrap();
         assert!(!stored_mail_open_in_app(&store));
+        store.set_meta(META_MAIL_OPEN_IN_APP, "true").unwrap();
+        assert!(stored_mail_open_in_app(&store));
         assert!(stored_mail_in_rail(&store));
     }
 
