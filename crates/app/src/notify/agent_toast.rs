@@ -49,11 +49,13 @@ pub(super) fn agent_toast_content(
     let follow_up_label = match agent.kind {
         AgentToastKind::Run { failed: true, .. } => Some(tr("common.retry")),
         AgentToastKind::Run { .. } => Some(tr("agents.run.open_session")),
-        AgentToastKind::Proposal { .. } => None,
+        AgentToastKind::Proposal { .. } | AgentToastKind::ExternalProposal { .. } => None,
     };
     let open_label = match agent.kind {
         AgentToastKind::Run { .. } => tr("agents.toast.open_chat"),
-        AgentToastKind::Proposal { .. } => tr("agents.toast.review"),
+        AgentToastKind::Proposal { .. } | AgentToastKind::ExternalProposal { .. } => {
+            tr("agents.toast.review")
+        }
     };
     let tint = if agent.failed() {
         theme::red_soft()

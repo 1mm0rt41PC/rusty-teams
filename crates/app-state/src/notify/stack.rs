@@ -140,6 +140,13 @@ pub enum ReplyState {
     Failed,
 }
 
+/// Where a mail/meeting approval toast sends the user when clicked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProposalTarget {
+    Mail,
+    Calendar,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentToastKind {
     Run {
@@ -149,6 +156,12 @@ pub enum AgentToastKind {
     },
     Proposal {
         proposal_id: String,
+    },
+    /// A pending mail or meeting approval. These live outside any conversation,
+    /// so clicking opens the Mail tab or the Calendar rather than a chat.
+    ExternalProposal {
+        proposal_id: String,
+        target: ProposalTarget,
     },
 }
 
@@ -165,10 +178,24 @@ impl AgentToast {
         matches!(self.kind, AgentToastKind::Run { failed: true, .. })
     }
 
+    /// The id of the conversation proposal this toast is for, if any. External
+    /// (mail/meeting) proposals return `None` here on purpose: they are tracked
+    /// separately, so the conversation drop logic never touches them.
     pub fn proposal_id(&self) -> Option<&str> {
         match &self.kind {
             AgentToastKind::Proposal { proposal_id } => Some(proposal_id),
-            AgentToastKind::Run { .. } => None,
+            AgentToastKind::Run { .. } | AgentToastKind::ExternalProposal { .. } => None,
+        }
+    }
+
+    /// The id and destination of the mail/meeting proposal this toast is for.
+    pub fn external_proposal(&self) -> Option<(&str, ProposalTarget)> {
+        match &self.kind {
+            AgentToastKind::ExternalProposal {
+                proposal_id,
+                target,
+            } => Some((proposal_id, *target)),
+            AgentToastKind::Run { .. } | AgentToastKind::Proposal { .. } => None,
         }
     }
 }

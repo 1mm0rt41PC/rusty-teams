@@ -30,8 +30,8 @@ use super::settings;
 use super::sound_cache::{self, SoundHandle};
 use super::sounds::{CallTone, Ringtone};
 use super::stack::{
-    AgentToast, AgentToastKind, FADE_IN, FAST_FADE, ReplyState, SENT_DURATION, SLOW_FADE,
-    ToastModel, ToastStack,
+    AgentToast, AgentToastKind, FADE_IN, FAST_FADE, ProposalTarget, ReplyState, SENT_DURATION,
+    SLOW_FADE, ToastModel, ToastStack,
 };
 use super::taskbar::taskbar_badge_count;
 use super::text::describe;
@@ -142,6 +142,8 @@ pub struct NotificationCenter {
     _agent_subscription: Option<Subscription>,
     started_at: DateTime<Utc>,
     known_proposals: HashSet<String>,
+    known_mail: HashSet<String>,
+    known_meeting: HashSet<String>,
     _proposal_observation: Option<Subscription>,
 }
 
@@ -190,6 +192,8 @@ impl NotificationCenter {
         let center = NotificationCenter {
             started_at: Utc::now(),
             known_proposals: HashSet::new(),
+            known_mail: HashSet::new(),
+            known_meeting: HashSet::new(),
             _proposal_observation: proposal_observation,
             main_window: window.window_handle(),
             main_native: platform::native_handle(window),
@@ -727,7 +731,7 @@ impl NotificationCenter {
                 ..
             } => crate::agents::retry_run(run_id, cx),
             AgentToastKind::Run { session_id, .. } => crate::agents::open_session(&session_id, cx),
-            AgentToastKind::Proposal { .. } => {}
+            AgentToastKind::Proposal { .. } | AgentToastKind::ExternalProposal { .. } => {}
         }
     }
 
@@ -765,6 +769,7 @@ impl NotificationCenter {
         for proposal in arrived {
             self.present_proposal(&proposal, cx);
         }
+        self.on_external_proposals(cx);
         self.refresh_badge(cx);
     }
 
@@ -792,6 +797,133 @@ impl NotificationCenter {
             proposal.jump_message_id(),
             Instant::now(),
         );
+        if let Some(model) = self.stack.get_mut(id) {
+            model.time = chrono::Local::now()
+                .format(crate::format::clock_format())
+                .to_string();
+        }
+        if decision.sound && !self.demo_mode {
+            self.play_notification_sound(cx);
+        }
+        if should_flash(&self.settings, decision.toast, self.main_window_active(cx))
+            && let Some(native) = self.main_native
+        {
+            platform::flash(native);
+        }
+        self.sync_windows(cx);
+    }
+
+    /// Mail and meeting approvals live outside any conversation, so they are
+    /// not in `pending_proposals`. Surface them as their own desktop toasts
+    /// (same sound/flash as a conversation proposal), deduped by id and dropped
+    /// once the approval is resolved. Mirrors `on_proposals` for those streams.
+    fn on_external_proposals(&mut self, cx: &mut Context<Self>) {
+        let mail = agent_api::mail_actions::pending_mail(cx);
+        let meetings = agent_api::meetings::pending_meetings(cx);
+        let mail_ids: HashSet<&str> = mail.iter().map(|proposal| proposal.id.as_str()).collect();
+        let meeting_ids: HashSet<&str> = meetings
+            .iter()
+            .map(|proposal| proposal.id.as_str())
+            .collect();
+        let resolved: Vec<u64> = self
+            .stack
+            .ids()
+            .into_iter()
+            .filter(|id| {
+                self.stack
+                    .get(*id)
+                    .and_then(|toast| toast.agent.as_ref()?.external_proposal())
+                    .is_some_and(|(proposal_id, target)| match target {
+                        ProposalTarget::Mail => !mail_ids.contains(proposal_id),
+                        ProposalTarget::Calendar => !meeting_ids.contains(proposal_id),
+                    })
+            })
+            .collect();
+        for id in resolved {
+            self.drop_toast(id, cx);
+        }
+        let new_mail: Vec<(String, String, String, String)> = mail
+            .iter()
+            .filter(|proposal| {
+                !self.known_mail.contains(&proposal.id) && proposal.created_at >= self.started_at
+            })
+            .map(|proposal| {
+                let agent = agent_api::agent_label(proposal.agent.as_deref());
+                (
+                    proposal.id.clone(),
+                    format!("{agent} · Mail"),
+                    proposal.action.summary(),
+                    "Waiting for your approval".to_owned(),
+                )
+            })
+            .collect();
+        let new_meeting: Vec<(String, String, String, String)> = meetings
+            .iter()
+            .filter(|proposal| {
+                !self.known_meeting.contains(&proposal.id) && proposal.created_at >= self.started_at
+            })
+            .map(|proposal| {
+                let agent = agent_api::agent_label(proposal.agent.as_deref());
+                (
+                    proposal.id.clone(),
+                    format!("{agent} · Calendar"),
+                    format!("Meeting: {}", proposal.draft.subject),
+                    "Waiting for your approval".to_owned(),
+                )
+            })
+            .collect();
+        self.known_mail = mail.iter().map(|proposal| proposal.id.clone()).collect();
+        self.known_meeting = meetings
+            .iter()
+            .map(|proposal| proposal.id.clone())
+            .collect();
+        for (id, header, title, body) in new_mail {
+            self.present_external(id, ProposalTarget::Mail, header, title, body, cx);
+        }
+        for (id, header, title, body) in new_meeting {
+            self.present_external(id, ProposalTarget::Calendar, header, title, body, cx);
+        }
+    }
+
+    fn present_external(
+        &mut self,
+        proposal_id: String,
+        target: ProposalTarget,
+        header: String,
+        title: String,
+        body: String,
+        cx: &mut Context<Self>,
+    ) {
+        // No per-chat desktop setting applies to a mail/meeting proposal, so
+        // gate it exactly as a conversation proposal would be with its chat set
+        // to the default ("match all chats"): honours do-not-disturb, quiet
+        // hours, pause and in-call muting. The in-app notice banner and the
+        // rail badge already cover the proposal while the window is focused, so
+        // treat an active window as "in foreground" to suppress the extra
+        // desktop toast; it fires when the user is looking elsewhere.
+        let desktop = self.app.read(cx).chat_desktop_notifications("");
+        let mut environment = self.environment("", cx);
+        environment.chat_in_foreground = self.main_window_active(cx);
+        let decision = decide_proposal(&self.settings, desktop, environment);
+        if !decision.toast {
+            return;
+        }
+        let conversation_id = match target {
+            ProposalTarget::Mail => "mail",
+            ProposalTarget::Calendar => "calendar",
+        };
+        let toast = AgentToast {
+            kind: AgentToastKind::ExternalProposal {
+                proposal_id,
+                target,
+            },
+            header,
+            title,
+            body,
+        };
+        let id = self
+            .stack
+            .push_agent(toast, conversation_id, "", Instant::now());
         if let Some(model) = self.stack.get_mut(id) {
             model.time = chrono::Local::now()
                 .format(crate::format::clock_format())
@@ -1908,6 +2040,19 @@ impl NotificationCenter {
 
     pub fn activate(&mut self, id: u64, cx: &mut Context<Self>) {
         if self.is_dismissed(id) {
+            return;
+        }
+        if let Some(target) = self
+            .stack
+            .get(id)
+            .and_then(|toast| Some(toast.agent.as_ref()?.external_proposal()?.1))
+        {
+            self.drop_toast(id, cx);
+            self.raise_main_window(cx);
+            self.app.update(cx, |state, cx| match target {
+                ProposalTarget::Mail => state.open_mail(cx),
+                ProposalTarget::Calendar => state.open_calendar(cx),
+            });
             return;
         }
         if let Some((org, conversation_id)) = self
