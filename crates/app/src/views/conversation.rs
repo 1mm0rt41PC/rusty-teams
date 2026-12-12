@@ -1075,6 +1075,8 @@ impl ConversationView {
             | AppEvent::FollowedStatus { .. }
             | AppEvent::OrgMessage(_)
             | AppEvent::Mail
+            | AppEvent::OpenMail
+            | AppEvent::OpenCalendar
             | AppEvent::Call => {}
             AppEvent::Refresh | AppEvent::LiveMeeting => cx.notify(),
             AppEvent::Saved => cx.notify(),
