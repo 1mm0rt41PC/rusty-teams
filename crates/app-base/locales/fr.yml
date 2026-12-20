@@ -441,6 +441,21 @@ settings:
     call_group: "Appels transférés"
     call_queue: "Appels de la file d'attente"
     delegate: "Appels délégués"
+mail:
+  refresh: Actualiser
+  open_outlook: Ouvrir Outlook
+  loading: Chargement de la boîte de réception…
+  no_mail: Aucun message dans la boîte de réception
+  no_subject: (Sans objet)
+  pick_message: Sélectionnez un message pour le lire ici
+  loading_message: Chargement du message…
+  preview_failed: Impossible de charger ce message
+  preview_truncated: Ce message est long ; ouvrez-le dans Outlook pour voir la suite
+  list_failed: Impossible de charger la boîte de réception
+  open_in_outlook: Ouvrir dans Outlook
+  to: "À :"
+  cc: "Cc :"
+  attachments_in_outlook: Pièces jointes, ouvrez dans Outlook pour les voir
 rail:
   activity: Activité
   chat: Conversation
@@ -449,6 +464,7 @@ rail:
   calendar: Calendrier
   calendar_short: Agenda
   calls: Appels
+  mail: Courrier
   agents: Agents
   shortcut_activity: Ouvrir Activité
   shortcut_chats: Afficher les conversations
