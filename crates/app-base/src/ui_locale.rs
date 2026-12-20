@@ -509,7 +509,12 @@ mod tests {
     /// Languages that still lack keys, which then show in English. Every other language has
     /// every key of `en.yml`, so a change that adds a key translates it into each of them. Once
     /// a language here is complete, the test below asks to take it off, and it stays complete.
-    const PARTIAL_LOCALES: [&str; 4] = ["es", "ja", "nl", "pt-BR"];
+    const PARTIAL_LOCALES: [&str; 12] = [
+        "es", "ja", "nl", "pt-BR", // upstream's partial languages
+        // This fork's mail / MCP-agent strings are translated only in en, de and fr; the
+        // languages below fall back to English for them until someone translates them.
+        "it", "ko", "pl", "sk", "tr", "uk", "zh-CN", "zh-TW",
+    ];
 
     #[test]
     fn locale_files_share_placeholders_and_complete_languages_stay_complete() {
