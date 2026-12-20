@@ -141,6 +141,7 @@ impl SidebarTab {
             SidebarTab::Channels => "channels",
             SidebarTab::Calendar => "calendar",
             SidebarTab::Calls => "calls",
+            SidebarTab::Mail => "mail",
             SidebarTab::Agents => "agents",
         }
     }
@@ -152,6 +153,7 @@ impl SidebarTab {
             SidebarTab::Channels,
             SidebarTab::Calendar,
             SidebarTab::Calls,
+            SidebarTab::Mail,
             SidebarTab::Agents,
         ]
         .into_iter()
@@ -651,6 +653,11 @@ impl SidebarView {
             SidebarTab::Calendar => state.calendar_available(),
             SidebarTab::Channels => state.mode.capabilities().teams_and_channels,
             SidebarTab::Calls => state.mode.capabilities().calls(),
+            SidebarTab::Mail => {
+                state.mail_in_rail
+                    && state.mode.capabilities().context
+                        == app_base::account_context::TeamsContext::Work
+            }
             SidebarTab::Activity | SidebarTab::Chats => true,
         }
     }

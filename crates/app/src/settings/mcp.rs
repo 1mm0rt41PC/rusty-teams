@@ -1017,8 +1017,9 @@ impl McpView {
             ),
             (
                 "mcp-mail",
-                "Mail",
-                "Read, search, file, draft and send Outlook mail. Pick below which writes need your approval",
+                "Mail".to_owned(),
+                "Read, search, file, draft and send Outlook mail. Pick below which writes need your approval"
+                    .to_owned(),
                 theme::amber(),
                 policy.mail,
                 |policy| policy.mail = !policy.mail,
