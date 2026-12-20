@@ -21,7 +21,8 @@ use serde_json::json;
 use store::{HIGHLIGHT_END, HIGHLIGHT_START, MessageRecord, RecentScope, Store};
 
 use crate::hub::{
-    AgentHub, FreeWritingAsk, NewProposal, NewReactionProposal, ProposalImage, ProposalMention,
+    AgentHub, FreeWritingAsk, MailAction, NewProposal, NewReactionProposal, ProposalImage,
+    ProposalMention,
 };
 use crate::meetings::{
     CreateMeetingParams, FindAvailabilityParams, MEETINGS_DISABLED, availability_request,
@@ -70,6 +71,9 @@ const CALENDAR_DISABLED: &str =
     "calendar access is turned off (enable it in rusty-teams Settings > MCP)";
 const TRANSCRIPTS_DISABLED: &str =
     "meeting transcripts are turned off (enable them in rusty-teams Settings > MCP)";
+const MAIL_DISABLED: &str = "mail is turned off (enable it in rusty-teams Settings > MCP)";
+/// Keep listings small: the agent pages with folders/search rather than bulk-read.
+const DEFAULT_MAIL_ROWS: u32 = 15;
 
 #[derive(Clone)]
 pub struct TeamsTools {
@@ -237,6 +241,74 @@ pub struct ListMeetingsParams {
 pub struct GetTranscriptParams {
     /// Meeting chat id as returned by list_meetings (meeting_chat_id).
     pub meeting_chat_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListMailParams {
+    /// Folder to read: a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id from list_mail_folders. Default inbox.
+    pub folder: Option<String>,
+    /// How many newest messages to return. Default 15, max 50.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchMailParams {
+    /// Words to search for across the whole mailbox. Every word is a prefix match.
+    pub query: String,
+    /// How many results to return. Default 15, max 50.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMailParams {
+    /// Message id from list_mail or search_mail.
+    pub message_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MoveMailParams {
+    /// Message id from list_mail or search_mail. The move mints a new id, returned as "id".
+    pub message_id: String,
+    /// Destination folder: a well-known name or a folder id from list_mail_folders.
+    pub destination: String,
+    /// Your session id, so the user can tell actions of different sessions apart.
+    pub session_id: Option<String>,
+    /// Your name, shown to the user on the approval card.
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendMailParams {
+    /// Recipient SMTP addresses.
+    pub to: Vec<String>,
+    /// The subject line.
+    pub subject: String,
+    /// The plain-text body.
+    pub body: String,
+    /// Your session id, so the user can tell actions of different sessions apart.
+    pub session_id: Option<String>,
+    /// Your name, shown to the user on the approval card.
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateDraftParams {
+    /// Recipient SMTP addresses. Optional: a draft can be left without recipients.
+    pub to: Option<Vec<String>>,
+    /// The subject line.
+    pub subject: String,
+    /// The plain-text body.
+    pub body: String,
+    /// Your session id, so the user can tell actions of different sessions apart.
+    pub session_id: Option<String>,
+    /// Your name, shown to the user on the approval card.
+    pub agent: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateMailFolderParams {
+    /// Display name of the new top-level mail folder.
+    pub name: String,
 }
 
 #[derive(Serialize)]
@@ -938,7 +1010,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "Wait up to timeout_seconds (default 25, max 50) for events in allowed conversations: new_message, user_typing, user_sent, proposal_resolved (outcome sent = sent unchanged and queued for delivery, edited (also: large images moved into the composer to upload as files), discarded, stale, superseded, or revision_requested with feedback: the user's instructions for a new version of the message), reaction_resolved (outcome accepted, discarded or stale), reaction_changed (someone changed the reactions on one of the user's own recent messages: conversation_id, message_id and reactions as in read_messages), free_writing_changed (the user allowed writing without review in a conversation until the given time, or stopped it: until null). Returns {events, next}. Call again with since set to next to continue without missing events. Without since, only events from now on are returned."
+        description = "Wait up to timeout_seconds (default 25, max 50) for events in allowed conversations: new_message, user_typing, user_sent, proposal_resolved (outcome sent = sent unchanged and queued for delivery, edited (also: large images moved into the composer to upload as files), discarded, stale, superseded, or revision_requested with feedback: the user's instructions for a new version of the message), reaction_resolved (outcome accepted, discarded or stale), reaction_changed (someone changed the reactions on one of the user's own recent messages: conversation_id, message_id and reactions as in read_messages), free_writing_changed (the user allowed writing without review in a conversation until the given time, or stopped it: until null), mail_resolved (a mail action you proposed was resolved: proposal_id and outcome sent, drafted, moved, discarded or failed). Returns {events, next}. Call again with since set to next to continue without missing events. Without since, only events from now on are returned."
     )]
     async fn wait_for_event(
         &self,
@@ -1104,6 +1176,240 @@ impl TeamsTools {
             }))),
             Err(error) => Err(failure(error)),
         }
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List the mailbox's top-level mail folders with their ids, total and unread counts (Inbox, Archive, custom folders, …). Use a folder id with list_mail or move_mail to file a message in the right place. Needs the mail permission."
+    )]
+    async fn list_mail_folders(&self) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folders = self.source.mail_folders().await.map_err(failure)?;
+        Ok(render(folders))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List every mail folder including nested ones, each with its full path (like /Parent/Child/), id, total and unread counts, sorted by path. Use this when folders are nested; list_mail_folders returns only the top level. Needs the mail permission."
+    )]
+    async fn list_mail_folder_paths(&self) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folders = self.source.mail_folder_tree().await.map_err(failure)?;
+        Ok(render(folders))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List the newest messages of one mail folder, newest first. Each row has id, subject, from, to, received (RFC 3339), is_read, has_attachments, preview and web_link - no body. Use get_mail for the full text. folder is a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id from list_mail_folders; default inbox. Needs the mail permission."
+    )]
+    async fn list_mail(
+        &self,
+        Parameters(params): Parameters<ListMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folder = params.folder.unwrap_or_else(|| "inbox".to_owned());
+        ensure_short(&[("folder", &folder)])?;
+        let rows = self
+            .source
+            .list_mail(folder, params.limit.unwrap_or(DEFAULT_MAIL_ROWS))
+            .await
+            .map_err(failure)?;
+        Ok(render(rows))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "Full-text search across the whole mailbox, every word a prefix match. Scope a word to a field with a keyword prefix: from:alice@x.com, to:bob, subject:budget, received:2026-12-01, hasattachments:true (combine them, e.g. \"from:alice subject:invoice\"). Returns the same summary rows as list_mail (id, subject, from, to, received, is_read, has_attachments, preview, web_link), no body. Needs the mail permission."
+    )]
+    async fn search_mail(
+        &self,
+        Parameters(params): Parameters<SearchMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("query", &params.query)])?;
+        if params.query.trim().is_empty() {
+            return Err("query is empty".to_owned());
+        }
+        let rows = self
+            .source
+            .search_mail(params.query, params.limit.unwrap_or(DEFAULT_MAIL_ROWS))
+            .await
+            .map_err(failure)?;
+        Ok(render(rows))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "Read one message in full by its id (from list_mail or search_mail): the summary fields plus body (readable text) and folder_id. Needs the mail permission."
+    )]
+    async fn get_mail(
+        &self,
+        Parameters(params): Parameters<GetMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("message_id", &params.message_id)])?;
+        let message = self
+            .source
+            .get_mail(params.message_id)
+            .await
+            .map_err(failure)?;
+        Ok(render(message))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Move a message to another folder, to file it. message_id is from list_mail or search_mail; destination is a well-known name (archive, deleteditems, …) or a folder id from list_mail_folders. The move mints a new id, returned as \"id\". By default the user approves it in the app first (state pending, then mail_resolved via wait_for_event with outcome moved, discarded or failed); when the user turned approval off for this tool it moves right away. Needs the mail permission."
+    )]
+    async fn move_mail(
+        &self,
+        Parameters(params): Parameters<MoveMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[
+            ("message_id", &params.message_id),
+            ("destination", &params.destination),
+        ])?;
+        if self
+            .hub
+            .policy()
+            .tool_needs_review(crate::policy::TOOL_MOVE_MAIL)
+        {
+            let proposal = self.hub.propose_mail(
+                MailAction::Move {
+                    message_id: params.message_id,
+                    destination: params.destination,
+                },
+                params.agent,
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
+        let moved = self
+            .source
+            .move_mail(params.message_id, params.destination)
+            .await
+            .map_err(failure)?;
+        Ok(render(moved))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject and body. By default the user approves it in the app first (state pending, then mail_resolved via wait_for_event with outcome sent, discarded or failed); when the user turned approval off for this tool it is sent right away (state sent). Needs the mail permission."
+    )]
+    async fn send_mail(
+        &self,
+        Parameters(params): Parameters<SendMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let recipients = clean_recipients(&params.to)?;
+        ensure_short(&[("subject", &params.subject)])?;
+        if self
+            .hub
+            .policy()
+            .tool_needs_review(crate::policy::TOOL_SEND_MAIL)
+        {
+            let proposal = self.hub.propose_mail(
+                MailAction::Send {
+                    to: recipients,
+                    subject: params.subject,
+                    body: params.body,
+                },
+                params.agent,
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
+        self.source
+            .send_mail(recipients, params.subject, params.body)
+            .await
+            .map_err(failure)?;
+        Ok(render(json!({ "state": "sent" })))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject and body. The draft is not sent; move it with move_mail or let the user review and send it from Outlook. By default the user approves it in the app first (state pending, then mail_resolved via wait_for_event with outcome drafted, discarded or failed); when the user turned approval off for this tool it is created right away. Needs the mail permission."
+    )]
+    async fn create_draft(
+        &self,
+        Parameters(params): Parameters<CreateDraftParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        // A draft may have no recipients. Only validate when at least one
+        // non-blank address is given, so an all-blank list yields an empty
+        // draft rather than an error.
+        let recipients = match params.to {
+            Some(to) if to.iter().any(|a| !a.trim().is_empty()) => clean_recipients(&to)?,
+            _ => Vec::new(),
+        };
+        ensure_short(&[("subject", &params.subject)])?;
+        if self
+            .hub
+            .policy()
+            .tool_needs_review(crate::policy::TOOL_CREATE_DRAFT)
+        {
+            let proposal = self.hub.propose_mail(
+                MailAction::Draft {
+                    to: recipients,
+                    subject: params.subject,
+                    body: params.body,
+                },
+                params.agent,
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
+        let draft = self
+            .source
+            .create_draft(recipients, params.subject, params.body)
+            .await
+            .map_err(failure)?;
+        Ok(render(draft))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Create a top-level mail folder and return its id and name, to file messages into with move_mail. Outlook refuses a name a sibling folder already has. Needs the mail permission."
+    )]
+    async fn create_mail_folder(
+        &self,
+        Parameters(params): Parameters<CreateMailFolderParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("name", &params.name)])?;
+        if params.name.trim().is_empty() {
+            return Err("name is empty".to_owned());
+        }
+        let folder = self
+            .source
+            .create_mail_folder(params.name)
+            .await
+            .map_err(failure)?;
+        Ok(render(folder))
     }
 
     fn store(&self) -> Result<Arc<Store>, String> {
@@ -1310,6 +1616,51 @@ fn ensure_short(arguments: &[(&str, &str)]) -> Result<(), String> {
             "{name} is longer than {MAX_ARGUMENT_CHARACTERS} characters"
         )),
         None => Ok(()),
+    }
+}
+
+/// Trim, drop empties, validate the address shape, dedup and cap the list.
+fn clean_recipients(addresses: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut recipients = Vec::new();
+    for address in addresses {
+        let address = address.trim();
+        if address.is_empty() {
+            continue;
+        }
+        if !looks_like_email(address) || address.chars().count() > MAX_ARGUMENT_CHARACTERS {
+            return Err(format!("not a valid email address: {address}"));
+        }
+        if seen.insert(address.to_owned()) {
+            recipients.push(address.to_owned());
+        }
+    }
+    if recipients.is_empty() {
+        return Err("to has no valid address".to_owned());
+    }
+    if recipients.len() > 20 {
+        return Err("too many recipients (max 20)".to_owned());
+    }
+    Ok(recipients)
+}
+
+/// A conservative "looks like `local@domain`" check: exactly one '@', a
+/// non-empty local part, a domain with a dot, and no internal whitespace. It
+/// rejects obvious typos (`a@`, `@b`, `x@y@z`) before the mail is dispatched;
+/// it is not a full RFC 5322 validator.
+fn looks_like_email(address: &str) -> bool {
+    if address.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = address.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        }
+        _ => false,
     }
 }
 
@@ -1769,7 +2120,10 @@ fn chat_kind(chat: &store::ChatRecord) -> ConversationKind {
 
 #[cfg(test)]
 mod tests {
-    use super::{agent_from_client_name, name_matches, post_subject, text_occurrences};
+    use super::{
+        agent_from_client_name, clean_recipients, looks_like_email, name_matches, post_subject,
+        text_occurrences,
+    };
     use crate::policy::ConversationKind;
 
     #[test]
@@ -1778,6 +2132,41 @@ mod tests {
         assert_eq!(agent_from_client_name("codex-mcp-client"), Some("codex"));
         assert_eq!(agent_from_client_name("claude-clone"), None);
         assert_eq!(agent_from_client_name("Visual Studio Code"), None);
+    }
+
+    #[test]
+    fn looks_like_email_accepts_plausible_and_rejects_typos() {
+        assert!(looks_like_email("ada@example.com"));
+        assert!(looks_like_email("a.b+tag@sub.example.co.uk"));
+        assert!(!looks_like_email("a@"));
+        assert!(!looks_like_email("@b.com"));
+        assert!(!looks_like_email("x@y@z.com"));
+        assert!(!looks_like_email("no-at-sign"));
+        assert!(!looks_like_email("user@localhost"));
+        assert!(!looks_like_email("user@.com"));
+        assert!(!looks_like_email("user@domain."));
+        assert!(!looks_like_email("a b@c.com"));
+    }
+
+    #[test]
+    fn clean_recipients_trims_dedups_and_validates() {
+        assert_eq!(
+            clean_recipients(&[
+                " a@x.com ".to_owned(),
+                "a@x.com".to_owned(),
+                "b@y.io".to_owned()
+            ])
+            .unwrap(),
+            vec!["a@x.com".to_owned(), "b@y.io".to_owned()]
+        );
+        // Blanks are skipped; an all-blank or empty list has no valid address.
+        assert!(clean_recipients(&["   ".to_owned()]).is_err());
+        assert!(clean_recipients(&[]).is_err());
+        // One bad address fails the whole list.
+        assert!(clean_recipients(&["a@x.com".to_owned(), "nope".to_owned()]).is_err());
+        // More than 20 is refused.
+        let many: Vec<String> = (0..21).map(|i| format!("u{i}@x.com")).collect();
+        assert!(clean_recipients(&many).is_err());
     }
 
     #[test]

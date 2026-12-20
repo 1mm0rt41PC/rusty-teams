@@ -5,6 +5,8 @@ use gpui_kit::Entity;
 
 use crate::app_state::AppState;
 
+use super::stack::ProposalTarget;
+
 const CAPACITY: usize = 200;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -15,6 +17,9 @@ pub struct DesktopTarget {
     pub source: Option<Entity<AppState>>,
     pub is_channel: bool,
     pub proposal_id: Option<String>,
+    /// Set for a mail/meeting approval, which has no conversation: a click opens
+    /// the Mail tab or the Calendar instead of resolving `conversation_id`.
+    pub external: Option<ProposalTarget>,
 }
 
 #[derive(Default)]
@@ -54,6 +59,7 @@ mod tests {
             source: None,
             is_channel: false,
             proposal_id: None,
+            external: None,
         }
     }
 

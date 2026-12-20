@@ -1,5 +1,6 @@
 pub mod body;
 pub mod bridge;
+pub mod mail_actions;
 pub mod meetings;
 pub mod pending;
 pub mod source;
@@ -76,6 +77,7 @@ pub struct AgentApi {
     reinstall_note: Option<String>,
     demo: bool,
     announced_meetings: HashSet<String>,
+    announced_mail: HashSet<String>,
 }
 
 struct AgentApiHandle(Entity<AgentApi>);
@@ -185,6 +187,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         reinstall_note: None,
         demo,
         announced_meetings: HashSet::new(),
+        announced_mail: HashSet::new(),
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -195,6 +198,13 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         if demo && api.hub.pending_meetings().is_empty() {
             let _ = api.hub.propose_meeting(
                 crate::demo::agent_meeting_draft(),
+                Some("claude".to_owned()),
+                None,
+            );
+        }
+        if demo && api.hub.pending_mail().is_empty() {
+            let _ = api.hub.propose_mail(
+                crate::demo::agent_mail_action(),
                 Some("claude".to_owned()),
                 None,
             );
@@ -718,11 +728,19 @@ impl AgentApi {
     pub fn update_policy(&mut self, change: impl FnOnce(&mut AgentPolicy), cx: &mut Context<Self>) {
         let mut policy = self.hub.saved_policy();
         let previous_port = policy.port;
+        let previous_origins = policy.extra_allowed_origins();
         change(&mut policy);
         let port_changed = policy.port != previous_port;
+        let origins_changed = policy.extra_allowed_origins() != previous_origins;
         mcp::save_policy(&self.store, &policy);
         self.hub.set_policy(policy);
         self.reconcile(cx);
+        // reconcile leaves a server already running on the right port in place,
+        // but a changed origin allow-list only takes effect on a fresh bind, so
+        // restart it ourselves when the port did not already force one.
+        if origins_changed && !port_changed && matches!(self.status, ServerStatus::Running(_)) {
+            self.start_server(cx);
+        }
         if port_changed {
             self.reinstall_agent_configs(cx);
         }
@@ -750,6 +768,13 @@ impl AgentApi {
                 meetings::announce(proposal, cx);
             }
             self.announced_meetings = pending.into_iter().map(|proposal| proposal.id).collect();
+        }
+        if matches!(event, mcp::UiEvent::MailProposalsChanged) {
+            let pending = self.hub.pending_mail();
+            for proposal in mail_actions::unannounced(&self.announced_mail, &pending) {
+                mail_actions::announce(proposal, cx);
+            }
+            self.announced_mail = pending.into_iter().map(|proposal| proposal.id).collect();
         }
         if let mcp::UiEvent::ReactionProposalChanged(reaction) = &event
             && let Some(excerpt) = pending::reacted_excerpt(
@@ -830,13 +855,15 @@ impl AgentApi {
         let generation = self.generation;
         let previous = self.server.take();
         let (hub, source, token) = (self.hub.clone(), self.source.clone(), self.token.clone());
-        let port = self.hub.policy().port;
+        let policy = self.hub.policy();
+        let port = policy.port;
+        let extra_origins = policy.extra_allowed_origins();
         self.status = ServerStatus::Starting;
         let receiver = runtime::spawn(async move {
             if let Some(previous) = previous {
                 previous.shutdown().await;
             }
-            mcp::start(hub, source, port, token).await
+            mcp::start(hub, source, port, token, extra_origins).await
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {

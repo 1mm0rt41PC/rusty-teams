@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use rand::RngCore;
 use store::Store;
 
-use crate::policy::{Access, AgentPolicy, DEFAULT_PORT};
+use crate::policy::{Access, AgentPolicy, DEFAULT_PORT, normalize_loopback_origin};
 
 const SETTINGS_KEY: &str = "mcp.settings";
 /// Before 0.6.2 the policy shared this key with the agent settings, so each save erased the other.
@@ -86,6 +86,25 @@ fn serialize(policy: &AgentPolicy) -> String {
         ("calendar", policy.calendar.to_string()),
         ("transcripts", policy.transcripts.to_string()),
         ("meetings", policy.meetings.to_string()),
+        ("mail", policy.mail.to_string()),
+        (
+            "review_tools",
+            policy
+                .review_tools
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
+        (
+            "extra_origins",
+            policy
+                .extra_origins
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(","),
+        ),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}"))
@@ -110,6 +129,20 @@ fn parse(text: &str) -> AgentPolicy {
             "calendar" => policy.calendar = flag,
             "transcripts" => policy.transcripts = flag,
             "meetings" => policy.meetings = flag,
+            "mail" => policy.mail = flag,
+            "review_tools" => {
+                policy.review_tools = value
+                    .split(',')
+                    .filter(|tool| !tool.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+            }
+            "extra_origins" => {
+                policy.extra_origins = value
+                    .split(',')
+                    .filter_map(normalize_loopback_origin)
+                    .collect();
+            }
             _ => {}
         }
     }
@@ -138,8 +171,41 @@ mod tests {
             transcripts: true,
             meetings: true,
             granted: BTreeSet::new(),
+            mail: true,
+            review_tools: ["send_mail", "move_mail"]
+                .iter()
+                .map(|tool| (*tool).to_owned())
+                .collect(),
+            extra_origins: ["http://127.0.0.1:8480", "http://localhost:5173"]
+                .iter()
+                .map(|origin| (*origin).to_owned())
+                .collect(),
         };
         assert_eq!(parse(&serialize(&policy)), policy);
+    }
+
+    #[test]
+    fn extra_origins_drop_non_loopback_and_malformed_entries_on_parse() {
+        let policy = parse(
+            "extra_origins=http://127.0.0.1:8480,http://evil.example:9000,garbage,http://localhost:5173/",
+        );
+        assert_eq!(
+            policy.extra_origins,
+            ["http://127.0.0.1:8480", "http://localhost:5173"]
+                .iter()
+                .map(|origin| (*origin).to_owned())
+                .collect()
+        );
+    }
+
+    #[test]
+    fn an_empty_review_set_round_trips_and_does_not_fall_back_to_the_default() {
+        let policy = AgentPolicy {
+            review_tools: BTreeSet::new(),
+            ..AgentPolicy::default()
+        };
+        assert_eq!(parse(&serialize(&policy)), policy);
+        assert!(parse(&serialize(&policy)).review_tools.is_empty());
     }
 
     #[test]

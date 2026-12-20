@@ -11,11 +11,15 @@ mod source;
 mod tools;
 
 pub use hub::{
-    AgentHub, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk, MeetingOutcome,
-    MeetingProposal, NewProposal, NewReactionProposal, Outcome, Proposal, ProposalImage,
-    ProposalMention, ReactionOutcome, ReactionProposal, Revision, UiEvent, Wakeup,
+    AgentHub, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk, MailAction, MailOutcome,
+    MailProposal, MeetingOutcome, MeetingProposal, NewProposal, NewReactionProposal, Outcome,
+    Proposal, ProposalImage, ProposalMention, ReactionOutcome, ReactionProposal, Revision, UiEvent,
+    Wakeup,
 };
-pub use policy::{Access, AgentPolicy, ConversationKind, DEFAULT_PORT};
+pub use policy::{
+    Access, AgentPolicy, ConversationKind, DEFAULT_PORT, REVIEWABLE_TOOLS, TOOL_CREATE_DRAFT,
+    TOOL_MOVE_MAIL, TOOL_SEND_MAIL, normalize_loopback_origin,
+};
 pub use remote::{ListedTool, ToolSession};
 pub use server::{ServerError, ServerHandle, start};
 pub use settings::{

@@ -72,6 +72,8 @@ pub mod jumbo_emoji;
 mod last_views;
 pub mod lightbox;
 pub mod link_preview;
+mod mail_list;
+pub mod mail_proposal_card;
 pub mod manage_team_page;
 pub mod meeting_proposal_card;
 pub mod message_actions;

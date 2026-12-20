@@ -30,7 +30,7 @@ pub fn announce(proposal: &MeetingProposal, cx: &mut App) {
         ],
     );
     let action = NoticeAction::new(&tr("agents.toast.review"), |state, cx| {
-        state.open_calendar(cx)
+        state.reveal_calendar(cx)
     });
     handle
         .0

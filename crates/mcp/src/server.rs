@@ -41,6 +41,7 @@ pub async fn start(
     source: Arc<dyn TeamsSource>,
     port: u16,
     token: String,
+    extra_origins: Vec<String>,
 ) -> Result<ServerHandle, ServerError> {
     let listener = TcpListener::bind(("127.0.0.1", port))
         .await
@@ -54,6 +55,7 @@ pub async fn start(
     let auth = AuthState {
         port: addr.port(),
         token,
+        extra_origins,
     };
     let shutdown = CancellationToken::new();
     let mut config = StreamableHttpServerConfig::default()

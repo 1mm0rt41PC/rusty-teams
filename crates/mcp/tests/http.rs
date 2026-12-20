@@ -286,6 +286,7 @@ impl Harness {
             }),
             0,
             TOKEN.to_owned(),
+            Vec::new(),
         )
         .await
         .unwrap();
@@ -453,8 +454,16 @@ async fn raw_status(addr: std::net::SocketAddr, host: &str, authorization: Optio
     response.split_whitespace().nth(1).unwrap().parse().unwrap()
 }
 
+async fn raw_response(addr: std::net::SocketAddr, request: &str) -> String {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).await.unwrap();
+    response
+}
+
 #[tokio::test]
-async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
+async fn lists_all_twenty_three_tools_and_marks_reads_read_only() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
     let tools = client.list_all_tools().await.unwrap();
@@ -470,6 +479,10 @@ async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
             "add_reaction",
             "create_meeting",
             "schedule_wakeup",
+            "move_mail",
+            "send_mail",
+            "create_draft",
+            "create_mail_folder",
         ]
         .contains(&tool.name.as_ref());
         assert_eq!(read_only == Some(true), !writes, "{}", tool.name);
@@ -483,17 +496,26 @@ async fn lists_all_fourteen_tools_and_marks_reads_read_only() {
         names,
         [
             "add_reaction",
+            "create_draft",
+            "create_mail_folder",
             "create_meeting",
             "find_availability",
             "get_image",
+            "get_mail",
             "get_transcript",
             "list_channels",
             "list_chats",
+            "list_mail",
+            "list_mail_folder_paths",
+            "list_mail_folders",
             "list_meetings",
+            "move_mail",
             "read_messages",
             "recent_messages",
             "schedule_wakeup",
+            "search_mail",
             "search_messages",
+            "send_mail",
             "wait_for_event",
             "write_message"
         ]
@@ -737,6 +759,76 @@ async fn rejects_missing_token_bad_host_and_serves_healthz() {
 }
 
 #[tokio::test]
+async fn cors_preflight_and_response_name_an_allowed_extra_origin() {
+    let store = Arc::new(Store::open_in_memory().unwrap());
+    seed(&store);
+    let (ui, _receiver) = tokio::sync::mpsc::unbounded_channel();
+    let policy = AgentPolicy {
+        enabled: true,
+        ..AgentPolicy::default()
+    };
+    let hub = AgentHub::new(store.clone(), policy, ui);
+    let server = mcp::start(
+        hub,
+        Arc::new(FakeSource { store }),
+        0,
+        TOKEN.to_owned(),
+        vec!["http://127.0.0.1:8480".to_owned()],
+    )
+    .await
+    .unwrap();
+    let addr = server.addr;
+    let own_host = addr.to_string();
+
+    // The preflight from the allowed browser origin is answered, before any
+    // token check, with the headers that let the real request through.
+    let allowed = raw_response(
+        addr,
+        &format!(
+            "OPTIONS /mcp HTTP/1.1\r\nHost: {own_host}\r\nOrigin: http://127.0.0.1:8480\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: authorization, content-type\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(allowed.starts_with("http/1.1 204"), "{allowed}");
+    assert!(
+        allowed.contains("access-control-allow-origin: http://127.0.0.1:8480"),
+        "{allowed}"
+    );
+    assert!(
+        allowed.contains("access-control-allow-headers: authorization, content-type"),
+        "{allowed}"
+    );
+
+    // A preflight from an origin that is not on the list gets no allow-origin
+    // header, so the browser blocks it.
+    let denied = raw_response(
+        addr,
+        &format!(
+            "OPTIONS /mcp HTTP/1.1\r\nHost: {own_host}\r\nOrigin: http://127.0.0.1:9999\r\nAccess-Control-Request-Method: POST\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(!denied.contains("access-control-allow-origin"), "{denied}");
+
+    // The real response also names the origin, whatever its status, so the
+    // page can read the body back.
+    let posted = raw_response(
+        addr,
+        &format!(
+            "POST /mcp HTTP/1.1\r\nHost: {own_host}\r\nOrigin: http://127.0.0.1:8480\r\nAuthorization: Bearer {TOKEN}\r\nAccept: application/json, text/event-stream\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+        ),
+    )
+    .await
+    .to_ascii_lowercase();
+    assert!(
+        posted.contains("access-control-allow-origin: http://127.0.0.1:8480"),
+        "{posted}"
+    );
+}
+
+#[tokio::test]
 async fn lists_only_allowed_conversations() {
     let harness = Harness::start(true).await;
     let client = harness.client().await;
@@ -976,6 +1068,7 @@ async fn a_second_server_on_the_same_port_reports_it_clearly() {
         Arc::new(FakeSource { store }),
         harness.server.addr.port(),
         TOKEN.to_owned(),
+        Vec::new(),
     )
     .await;
     let error = result.err().expect("port is taken");
