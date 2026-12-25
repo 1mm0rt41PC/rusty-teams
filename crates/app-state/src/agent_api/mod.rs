@@ -318,6 +318,37 @@ pub fn update_policy(cx: &mut App, change: impl FnOnce(&mut AgentPolicy)) {
     }
 }
 
+pub fn gateway_config(cx: &App) -> mail_gateway::MailGatewayConfig {
+    handle(cx)
+        .map(|api| api.read(cx).gateway_config.clone())
+        .unwrap_or_default()
+}
+
+pub fn gateway_status(cx: &App) -> ServerStatus {
+    handle(cx)
+        .map(|api| api.read(cx).gateway_status.clone())
+        .unwrap_or(ServerStatus::Off)
+}
+
+pub fn update_gateway_config(
+    cx: &mut App,
+    change: impl FnOnce(&mut mail_gateway::MailGatewayConfig),
+) {
+    if let Some(api) = handle(cx) {
+        api.update(cx, |api, cx| {
+            let mut config = api.gateway_config.clone();
+            change(&mut config);
+            api.set_gateway_config(config, cx);
+        });
+    }
+}
+
+pub fn regenerate_gateway_password(cx: &mut App) {
+    update_gateway_config(cx, |config| {
+        config.password = mail_gateway::generate_password();
+    });
+}
+
 pub fn proposal(conversation_id: &str, cx: &App) -> Option<ProposalEntry> {
     handle(cx)?
         .read(cx)
