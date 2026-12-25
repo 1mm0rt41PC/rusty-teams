@@ -15,4 +15,4 @@ mod smtp;
 
 pub use auth::Credentials;
 pub use outgoing::{Attachment, OutgoingMail, ParseError, parse};
-pub use smtp::{MailSender, SendError, serve, serve_connection};
+pub use smtp::{GatewayHandle, MailSender, SendError, serve_connection, start};

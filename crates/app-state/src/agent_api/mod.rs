@@ -79,6 +79,10 @@ pub struct AgentApi {
     demo: bool,
     announced_meetings: HashSet<String>,
     announced_mail: HashSet<String>,
+    gateway: Option<mailgw::GatewayHandle>,
+    gateway_status: ServerStatus,
+    gateway_generation: u64,
+    gateway_config: mail_gateway::MailGatewayConfig,
 }
 
 struct AgentApiHandle(Entity<AgentApi>);
@@ -171,6 +175,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
     }
     let hub = AgentHub::new(store.clone(), policy, ui);
     let token = mcp::load_or_create_token(&store).unwrap_or_default();
+    let gateway_config = mail_gateway::load_config(&store);
     let source = Arc::new(AppSource::new(store.clone()));
     let seen_proposals = pending::decode_seen(store.meta(SEEN_PROPOSALS_KEY).ok().flatten());
     let api = cx.new(|_| AgentApi {
@@ -189,6 +194,10 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         demo,
         announced_meetings: HashSet::new(),
         announced_mail: HashSet::new(),
+        gateway: None,
+        gateway_status: ServerStatus::Off,
+        gateway_generation: 0,
+        gateway_config,
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -219,10 +228,13 @@ pub fn engine_ready(engine: Arc<Engine>, cx: &mut App) {
     let Some(api) = handle(cx) else {
         return;
     };
-    let api = api.read(cx);
-    if api.source.set_engine(engine.clone()) {
-        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+    {
+        let api = api.read(cx);
+        if api.source.set_engine(engine.clone()) {
+            bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+        }
     }
+    api.update(cx, |api, cx| api.sync_gateway(cx));
 }
 
 pub fn handle(cx: &App) -> Option<Entity<AgentApi>> {
@@ -848,6 +860,81 @@ impl AgentApi {
             drop(runtime::spawn(server.shutdown()));
         }
         self.status = ServerStatus::Off;
+        cx.notify();
+    }
+
+    pub fn gateway_config(&self) -> &mail_gateway::MailGatewayConfig {
+        &self.gateway_config
+    }
+
+    pub fn gateway_status(&self) -> &ServerStatus {
+        &self.gateway_status
+    }
+
+    /// Replace the gateway config, persist it, and apply it (start/stop/restart).
+    pub fn set_gateway_config(
+        &mut self,
+        config: mail_gateway::MailGatewayConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.gateway_config = config;
+        mail_gateway::save_config(&self.store, &self.gateway_config);
+        self.sync_gateway(cx);
+    }
+
+    /// Start, restart or stop the local SMTP gateway to match the current config.
+    /// Dropping the previous handle stops the old server.
+    fn sync_gateway(&mut self, cx: &mut Context<Self>) {
+        self.gateway_generation += 1;
+        let generation = self.gateway_generation;
+        self.gateway = None;
+        if self.demo || !self.gateway_config.enabled {
+            self.gateway_status = ServerStatus::Off;
+            cx.notify();
+            return;
+        }
+        let port = self.gateway_config.port;
+        let credentials = self.gateway_config.credentials();
+        let sender = mail_gateway::GatewaySender::new(self.source.clone());
+        let addr = std::net::SocketAddr::from(([127, 0, 0, 1], port));
+        self.gateway_status = ServerStatus::Starting;
+        let receiver =
+            runtime::spawn(async move { mailgw::start(addr, credentials, sender).await });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.finish_gateway_start(generation, port, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_gateway_start(
+        &mut self,
+        generation: u64,
+        port: u16,
+        result: std::io::Result<mailgw::GatewayHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.gateway_generation {
+            // A newer sync superseded this one; dropping the handle stops its server.
+            drop(result.ok());
+            return;
+        }
+        self.gateway_status = match result {
+            Ok(handle) => {
+                self.gateway = Some(handle);
+                ServerStatus::Running(port)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                ServerStatus::PortInUse(port)
+            }
+            Err(error) => ServerStatus::Failed(error.to_string()),
+        };
         cx.notify();
     }
 

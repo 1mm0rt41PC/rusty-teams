@@ -1,8 +1,10 @@
 use std::future::Future;
+use std::net::SocketAddr;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::oneshot;
 
 use crate::auth::Credentials;
 use crate::outgoing::{self, OutgoingMail};
@@ -29,24 +31,71 @@ const MAX_MESSAGE_BYTES: usize = 34 * 1024 * 1024;
 const MAX_COMMAND_LINE: usize = 4 * 1024;
 const MAX_DATA_LINE: usize = 1024 * 1024;
 
-/// Accept SMTP connections until the listener fails. The caller must bind the
-/// listener to loopback; nothing here reaches beyond it.
-pub async fn serve<S: MailSender>(listener: TcpListener, credentials: Credentials, sender: S) {
+/// A running gateway. Dropping it (or calling [`GatewayHandle::shutdown`]) stops
+/// accepting new connections; in-flight ones finish on their own.
+pub struct GatewayHandle {
+    shutdown: Option<oneshot::Sender<()>>,
+}
+
+impl GatewayHandle {
+    pub fn shutdown(mut self) {
+        self.signal();
+    }
+
+    fn signal(&mut self) {
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+    }
+}
+
+impl Drop for GatewayHandle {
+    fn drop(&mut self) {
+        self.signal();
+    }
+}
+
+/// Bind `addr` and start serving SMTP in the background, returning a handle that
+/// stops it when dropped. `addr` must be loopback — the caller enforces that.
+/// Must be called from within a Tokio runtime. A bind failure (e.g. the port is
+/// taken) is returned so the caller can report it.
+pub async fn start<S: MailSender>(
+    addr: SocketAddr,
+    credentials: Credentials,
+    sender: S,
+) -> std::io::Result<GatewayHandle> {
+    let listener = TcpListener::bind(addr).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(accept_loop(listener, credentials, sender, shutdown_rx));
+    Ok(GatewayHandle {
+        shutdown: Some(shutdown_tx),
+    })
+}
+
+async fn accept_loop<S: MailSender>(
+    listener: TcpListener,
+    credentials: Credentials,
+    sender: S,
+    mut shutdown: oneshot::Receiver<()>,
+) {
     loop {
-        match listener.accept().await {
-            Ok((stream, _peer)) => {
-                let credentials = credentials.clone();
-                let sender = sender.clone();
-                tokio::spawn(async move {
-                    if let Err(error) = serve_connection(stream, &credentials, &sender).await {
-                        log::debug!("mailgw: smtp connection ended: {error}");
-                    }
-                });
-            }
-            Err(error) => {
-                log::warn!("mailgw: smtp accept failed: {error}");
-                return;
-            }
+        tokio::select! {
+            _ = &mut shutdown => return,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _peer)) => {
+                    let credentials = credentials.clone();
+                    let sender = sender.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) = serve_connection(stream, &credentials, &sender).await {
+                            log::debug!("mailgw: smtp connection ended: {error}");
+                        }
+                    });
+                }
+                Err(error) => {
+                    log::warn!("mailgw: smtp accept failed: {error}");
+                    return;
+                }
+            },
         }
     }
 }
