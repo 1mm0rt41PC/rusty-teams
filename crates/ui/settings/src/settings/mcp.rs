@@ -1101,7 +1101,7 @@ impl McpView {
             Hsla,
             bool,
             fn(&mut AgentPolicy),
-        ); 8] = [
+        ); 9] = [
             (
                 "mcp-write",
                 tr("settings.mcp.write"),
@@ -1195,6 +1195,22 @@ impl McpView {
                 policy.mail_review,
                 |policy| policy.mail_review = !policy.mail_review,
             ),
+            (
+                "mcp-mail-read-review",
+                tr("settings.mcp.mail_read_review"),
+                if policy.mail_read_review {
+                    tr("settings.mcp.mail_read_review_on")
+                } else {
+                    tr("settings.mcp.mail_read_review_off")
+                },
+                if policy.mail_read_review {
+                    theme::text_muted()
+                } else {
+                    theme::amber()
+                },
+                policy.mail_read_review,
+                |policy| policy.mail_read_review = !policy.mail_read_review,
+            ),
         ];
         v_flex()
             .w_full()
@@ -1210,8 +1226,8 @@ impl McpView {
                         if personal && !matches!(id, "mcp-write" | "mcp-review") {
                             return None;
                         }
-                        // The mail review setting only matters once mail is allowed.
-                        if id == "mcp-mail-review" && !policy.mail {
+                        // The mail review settings only matter once mail is allowed.
+                        if matches!(id, "mcp-mail-review" | "mcp-mail-read-review") && !policy.mail {
                             return None;
                         }
                         let row = if id == "mcp-calendar-details" && !policy.calendar {

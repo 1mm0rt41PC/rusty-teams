@@ -496,6 +496,21 @@ fn failure(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+/// When reading mail needs the user's say-so and no live grant allows it, return a pending result
+/// for the read tool to hand back. `None` lets the read go ahead.
+fn mail_read_gate(hub: &AgentHub) -> Option<Result<String, String>> {
+    if hub.policy().mail_read_needs_review() && !hub.mail_read_allowed() {
+        return Some(hub.propose_mail_read().map(|proposal| {
+            render(json!({
+                "state": "pending",
+                "proposal_id": proposal.id,
+                "message": "the user must allow reading their mail; follow this with wait_for_event and watch for mail_resolved (outcome allowed), then call again"
+            }))
+        }));
+    }
+    None
+}
+
 fn looks_like_email(address: &str) -> bool {
     if address.chars().any(char::is_whitespace) {
         return false;
@@ -641,11 +656,14 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "List the top-level mail folders of the signed-in mailbox, each with its id, display name and total/unread counts. Use a folder id with list_mail. Needs the mail permission."
+        description = "List the top-level mail folders of the signed-in mailbox, each with its id, display name and total/unread counts. Use a folder id with list_mail. Needs the mail permission. If mail read review is on, the first read returns {\"state\":\"pending\"} until the user allows reading (then reads work for a few minutes); watch for mail_resolved (outcome allowed) and call again."
     )]
     async fn list_mail_folders(&self) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
+        }
+        if let Some(gated) = mail_read_gate(&self.hub) {
+            return gated;
         }
         let folders = self.source.mail_folders().await.map_err(failure)?;
         Ok(render(folders))
@@ -653,11 +671,14 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "List every mail folder including nested ones, each with its full path (like /Parent/Child/), id, total and unread counts. Needs the mail permission."
+        description = "List every mail folder including nested ones, each with its full path (like /Parent/Child/), id, total and unread counts. Needs the mail permission. If mail read review is on, the first read returns {\"state\":\"pending\"} until the user allows reading; watch for mail_resolved (outcome allowed) and call again."
     )]
     async fn list_mail_folder_paths(&self) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
+        }
+        if let Some(gated) = mail_read_gate(&self.hub) {
+            return gated;
         }
         let folders = self.source.mail_folder_tree().await.map_err(failure)?;
         Ok(render(folders))
@@ -665,7 +686,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "List the newest messages of one mail folder, newest first: id, subject, from, to, received (RFC 3339), is_read, has_attachments, preview, web_link - no body. Use get_mail for the full text. folder is a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id; default inbox. Needs the mail permission."
+        description = "List the newest messages of one mail folder, newest first: id, subject, from, to, received (RFC 3339), is_read, has_attachments, preview, web_link - no body. Use get_mail for the full text. folder is a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id; default inbox. Needs the mail permission. If mail read review is on, the first read returns {\"state\":\"pending\"} until the user allows reading (then reads work for a few minutes); watch for mail_resolved (outcome allowed) and call again."
     )]
     async fn list_mail(
         &self,
@@ -673,6 +694,9 @@ impl TeamsTools {
     ) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
+        }
+        if let Some(gated) = mail_read_gate(&self.hub) {
+            return gated;
         }
         let folder = params.folder.unwrap_or_else(|| "inbox".to_owned());
         ensure_short(&[("folder", &folder)])?;
@@ -686,7 +710,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "Full-text search across the whole mailbox, every word a prefix match. Scope a word with from:, to:, subject:, received:, hasattachments:. Returns the same summary rows as list_mail, no body. Needs the mail permission."
+        description = "Full-text search across the whole mailbox, every word a prefix match. Scope a word with from:, to:, subject:, received:, hasattachments:. Returns the same summary rows as list_mail, no body. Needs the mail permission. If mail read review is on, the first read returns {\"state\":\"pending\"} until the user allows reading; watch for mail_resolved (outcome allowed) and call again."
     )]
     async fn search_mail(
         &self,
@@ -694,6 +718,9 @@ impl TeamsTools {
     ) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
+        }
+        if let Some(gated) = mail_read_gate(&self.hub) {
+            return gated;
         }
         ensure_short(&[("query", &params.query)])?;
         if params.query.trim().is_empty() {
@@ -709,7 +736,7 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = true),
-        description = "Read one message in full by its id (from list_mail or search_mail): the summary fields plus body (readable text) and folder_id. Needs the mail permission."
+        description = "Read one message in full by its id (from list_mail or search_mail): the summary fields plus body (readable text) and folder_id. Needs the mail permission. If mail read review is on, the first read returns {\"state\":\"pending\"} until the user allows reading (then reads work for a few minutes); watch for mail_resolved (outcome allowed) and call again."
     )]
     async fn get_mail(
         &self,
@@ -717,6 +744,9 @@ impl TeamsTools {
     ) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
+        }
+        if let Some(gated) = mail_read_gate(&self.hub) {
+            return gated;
         }
         ensure_short(&[("message_id", &params.message_id)])?;
         let message = self

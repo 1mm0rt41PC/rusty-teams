@@ -273,6 +273,8 @@ pub enum MailAction {
         message_id: String,
         destination: String,
     },
+    /// A request to read the mailbox (list, search or get), carrying no write.
+    Read,
 }
 
 impl MailAction {
@@ -284,7 +286,13 @@ impl MailAction {
             }
             MailAction::Draft { subject, .. } => format!("Save a draft: {subject}"),
             MailAction::Move { destination, .. } => format!("Move a message to {destination}"),
+            MailAction::Read => "read your mailbox".to_owned(),
         }
+    }
+
+    /// A read-access request rather than a write to carry out.
+    pub fn is_read(&self) -> bool {
+        matches!(self, MailAction::Read)
     }
 }
 
@@ -303,6 +311,7 @@ pub enum MailOutcome {
     Sent,
     Drafted,
     Moved,
+    Allowed,
     Discarded,
     Failed,
 }
@@ -663,6 +672,7 @@ struct HubState {
     free_writing: HashMap<String, FreeWriting>,
     pending_meetings: Vec<MeetingProposal>,
     pending_mail: Vec<MailProposal>,
+    mail_read_until: Option<Instant>,
     app_sessions: HashMap<String, AppSession>,
     session_tokens: HashMap<String, String>,
     revisions: HashMap<String, Revision>,
@@ -2078,6 +2088,47 @@ impl AgentHub {
         drop(state);
         let _ = self.ui.send(UiEvent::MailProposalsChanged);
         Ok(proposal)
+    }
+
+    /// Propose that the user allow reading the mailbox. One such request stands at a time: a second
+    /// read while one is pending reuses it.
+    pub fn propose_mail_read(&self) -> Result<MailProposal, String> {
+        let mut state = self.lock();
+        if let Some(existing) = state
+            .pending_mail
+            .iter()
+            .find(|proposal| proposal.action.is_read())
+        {
+            return Ok(existing.clone());
+        }
+        if state.pending_mail.len() >= MAX_PENDING_MAIL {
+            return Err(format!(
+                "{MAX_PENDING_MAIL} mail actions already wait for the user's review; wait for mail_resolved"
+            ));
+        }
+        let proposal = MailProposal {
+            id: uuid::Uuid::new_v4().to_string(),
+            action: MailAction::Read,
+            agent: None,
+            session_id: None,
+            created_at: Utc::now(),
+        };
+        state.pending_mail.push(proposal.clone());
+        drop(state);
+        let _ = self.ui.send(UiEvent::MailProposalsChanged);
+        Ok(proposal)
+    }
+
+    /// Allow reading the mailbox for the given span.
+    pub fn grant_mail_read(&self, span: Duration) {
+        self.lock().mail_read_until = Some(Instant::now() + span);
+    }
+
+    /// Whether reading the mailbox is currently allowed by a live grant.
+    pub fn mail_read_allowed(&self) -> bool {
+        self.lock()
+            .mail_read_until
+            .is_some_and(|until| Instant::now() < until)
     }
 
     pub fn pending_mail(&self) -> Vec<MailProposal> {

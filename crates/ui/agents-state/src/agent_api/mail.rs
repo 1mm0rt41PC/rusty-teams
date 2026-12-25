@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::time::Duration;
 
 use app_base::ui_locale::{tr, tr_with};
 use gpui_kit::*;
@@ -8,6 +9,9 @@ use super::handle;
 use crate::app_state::AppHandle;
 use crate::notice::NoticeAction;
 use crate::settings_section::SettingsSection;
+
+/// How long a mail-read approval lasts before the agent must ask again.
+const READ_GRANT: Duration = Duration::from_secs(600);
 
 pub fn unannounced<'a>(
     announced: &HashSet<String>,
@@ -73,6 +77,12 @@ pub fn approve_mail(proposal_id: &str, cx: &mut App) {
         raise(tr("agent_api.mail_off"), cx);
         return;
     }
+    // A read request carries no write: approving it opens a short read window.
+    if proposal.action.is_read() {
+        hub.grant_mail_read(READ_GRANT);
+        hub.resolve_mail(&proposal.id, MailOutcome::Allowed);
+        return;
+    }
     if demo {
         hub.resolve_mail(&proposal.id, done_outcome(&proposal.action));
         return;
@@ -105,6 +115,7 @@ fn done_outcome(action: &MailAction) -> MailOutcome {
         MailAction::Send { .. } => MailOutcome::Sent,
         MailAction::Draft { .. } => MailOutcome::Drafted,
         MailAction::Move { .. } => MailOutcome::Moved,
+        MailAction::Read => MailOutcome::Allowed,
     }
 }
 
@@ -128,6 +139,8 @@ async fn run(source: std::sync::Arc<dyn TeamsSource>, action: MailAction) -> Res
             .await
             .map(|_| ())
             .map_err(|error| error.to_string()),
+        // A read request is granted directly in approve_mail; it never reaches here.
+        MailAction::Read => Ok(()),
     }
 }
 

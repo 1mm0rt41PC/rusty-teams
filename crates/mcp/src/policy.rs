@@ -43,6 +43,9 @@ pub struct AgentPolicy {
     pub mail: bool,
     /// When set, mailbox writes (send, draft, move) wait for the user to approve them.
     pub mail_review: bool,
+    /// When set, reading mail (list, search, get) needs the user to allow it first; the
+    /// allowance then lasts a short while before it must be granted again.
+    pub mail_read_review: bool,
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
 }
@@ -62,6 +65,7 @@ impl Default for AgentPolicy {
             meetings: false,
             mail: false,
             mail_review: true,
+            mail_read_review: true,
             granted: BTreeSet::new(),
         }
     }
@@ -96,6 +100,11 @@ impl AgentPolicy {
     /// Whether a mailbox write should be proposed for the user's review first.
     pub fn mail_needs_review(&self) -> bool {
         self.mail_review
+    }
+
+    /// Whether reading mail needs the user to allow it first.
+    pub fn mail_read_needs_review(&self) -> bool {
+        self.mail_read_review
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {

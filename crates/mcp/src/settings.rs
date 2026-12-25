@@ -93,6 +93,7 @@ fn serialize(policy: &AgentPolicy) -> String {
         ("meetings", policy.meetings.to_string()),
         ("mail", policy.mail.to_string()),
         ("mail_review", policy.mail_review.to_string()),
+        ("mail_read_review", policy.mail_read_review.to_string()),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}"))
@@ -120,6 +121,7 @@ fn parse(text: &str) -> AgentPolicy {
             "meetings" => policy.meetings = flag,
             "mail" => policy.mail = flag,
             "mail_review" => policy.mail_review = flag,
+            "mail_read_review" => policy.mail_read_review = flag,
             _ => {}
         }
     }
@@ -153,6 +155,7 @@ mod tests {
             meetings: true,
             mail: true,
             mail_review: false,
+            mail_read_review: false,
             granted: BTreeSet::new(),
         };
         assert_eq!(parse(&serialize(&policy)), policy);
