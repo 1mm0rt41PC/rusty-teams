@@ -1,0 +1,47 @@
+# Creates a release tag on main and starts build.yml for it, which publishes the
+# GitHub release (Windows, Linux and macOS assets). Run it from the Actions tab
+# (workflow_dispatch) with the tag to cut, e.g. v0.12.1. A `-` in the tag makes a
+# pre-release (build.yml). This exists because tags cannot be pushed from some
+# environments; the runner's token pushes the tag instead.
+name: Release tag
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to create and release (e.g. v0.12.1)"
+        required: true
+
+permissions:
+  actions: write
+  contents: write
+
+concurrency:
+  group: release-tag
+  cancel-in-progress: false
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Create tag and dispatch build
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.event.inputs.tag }}
+        run: |
+          set -euo pipefail
+          if git rev-parse -q --verify "refs/tags/$TAG" >/dev/null; then
+            echo "Tag $TAG already exists." >&2
+            exit 1
+          fi
+          git tag "$TAG"
+          git push origin "$TAG"
+          # A tag pushed with the workflow token starts no workflow; a dispatch does.
+          gh workflow run build.yml --ref "$TAG"
+          echo "Tagged $TAG and dispatched build.yml."
