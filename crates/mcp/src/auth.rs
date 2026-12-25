@@ -1,8 +1,11 @@
 use crate::hub::AgentHub;
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::header::{AUTHORIZATION, HOST, ORIGIN};
-use axum::http::{HeaderMap, Request, StatusCode};
+use axum::http::header::{
+    ACCESS_CONTROL_ALLOW_HEADERS, ACCESS_CONTROL_ALLOW_METHODS, ACCESS_CONTROL_ALLOW_ORIGIN,
+    ACCESS_CONTROL_MAX_AGE, AUTHORIZATION, HOST, ORIGIN, VARY,
+};
+use axum::http::{HeaderMap, HeaderValue, Method, Request, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use std::sync::Arc;
@@ -43,10 +46,14 @@ impl AuthState {
     }
 
     pub fn allowed_origins(&self) -> Vec<String> {
-        self.allowed_hosts()
+        let mut origins: Vec<String> = self
+            .allowed_hosts()
             .into_iter()
             .map(|authority| format!("http://{authority}"))
-            .collect()
+            .collect();
+        // Extra browser origins the user configured, on top of loopback.
+        origins.extend(self.hub.policy().cors_origins.iter().cloned());
+        origins
     }
 
     fn host_allowed(&self, headers: &HeaderMap) -> bool {
@@ -82,7 +89,21 @@ pub async fn require_auth(
     next: Next,
 ) -> Response {
     let headers = request.headers();
-    if !auth.host_allowed(headers) || !auth.origin_allowed(headers) {
+    let host_ok = auth.host_allowed(headers);
+    let origin_ok = auth.origin_allowed(headers);
+    // The origin header, kept only when it is one we allow, to echo back for CORS.
+    let allowed_origin = header_text(headers, ORIGIN)
+        .filter(|_| origin_ok)
+        .and_then(|origin| HeaderValue::from_str(origin).ok());
+
+    // A CORS preflight carries no credentials: answer it here before the token check.
+    if request.method() == Method::OPTIONS {
+        if host_ok && origin_ok {
+            return cors_preflight(allowed_origin);
+        }
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    if !host_ok || !origin_ok {
         return StatusCode::FORBIDDEN.into_response();
     }
     let caller = if auth.token_valid(headers) {
@@ -96,7 +117,34 @@ pub async fn require_auth(
         return StatusCode::UNAUTHORIZED.into_response();
     };
     request.extensions_mut().insert(caller);
-    next.run(request).await
+    let mut response = next.run(request).await;
+    // Let an allowed browser origin read the response.
+    if let Some(origin) = allowed_origin {
+        let response_headers = response.headers_mut();
+        response_headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        response_headers.insert(VARY, HeaderValue::from_static("Origin"));
+    }
+    response
+}
+
+/// Answer a CORS preflight for an allowed origin.
+fn cors_preflight(allowed_origin: Option<HeaderValue>) -> Response {
+    let mut response = StatusCode::NO_CONTENT.into_response();
+    if let Some(origin) = allowed_origin {
+        let headers = response.headers_mut();
+        headers.insert(ACCESS_CONTROL_ALLOW_ORIGIN, origin);
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_METHODS,
+            HeaderValue::from_static("GET, POST, DELETE, OPTIONS"),
+        );
+        headers.insert(
+            ACCESS_CONTROL_ALLOW_HEADERS,
+            HeaderValue::from_static("authorization, content-type, mcp-session-id, mcp-protocol-version"),
+        );
+        headers.insert(ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
+        headers.insert(VARY, HeaderValue::from_static("Origin"));
+    }
+    response
 }
 
 pub async fn healthz() -> &'static str {
@@ -163,6 +211,27 @@ mod tests {
             let map = origin.map_or_else(HeaderMap::new, |value| headers(&[(ORIGIN, value)]));
             assert_eq!(auth().origin_allowed(&map), allowed, "{origin:?}");
         }
+    }
+
+    #[test]
+    fn configured_cors_origins_are_allowed_on_top_of_loopback() {
+        let policy = crate::policy::AgentPolicy {
+            cors_origins: vec!["https://app.example.com".to_owned()],
+            ..Default::default()
+        };
+        let auth = AuthState {
+            port: 47615,
+            token: "secret".to_owned(),
+            hub: AgentHub::new(
+                Arc::new(store::Store::open_in_memory().unwrap()),
+                policy,
+                tokio::sync::mpsc::unbounded_channel().0,
+            ),
+        };
+        // The configured origin and loopback are allowed; nothing else is.
+        assert!(auth.origin_allowed(&headers(&[(ORIGIN, "https://app.example.com")])));
+        assert!(auth.origin_allowed(&headers(&[(ORIGIN, "http://127.0.0.1:47615")])));
+        assert!(!auth.origin_allowed(&headers(&[(ORIGIN, "https://evil.example.com")])));
     }
 
     #[test]

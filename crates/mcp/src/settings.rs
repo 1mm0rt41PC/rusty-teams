@@ -94,6 +94,7 @@ fn serialize(policy: &AgentPolicy) -> String {
         ("mail", policy.mail.to_string()),
         ("mail_review", policy.mail_review.to_string()),
         ("mail_read_review", policy.mail_read_review.to_string()),
+        ("cors_origins", policy.cors_origins.join(",")),
     ]
     .iter()
     .map(|(key, value)| format!("{key}={value}"))
@@ -122,6 +123,14 @@ fn parse(text: &str) -> AgentPolicy {
             "mail" => policy.mail = flag,
             "mail_review" => policy.mail_review = flag,
             "mail_read_review" => policy.mail_read_review = flag,
+            "cors_origins" => {
+                policy.cors_origins = value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|origin| !origin.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            }
             _ => {}
         }
     }
@@ -156,6 +165,7 @@ mod tests {
             mail: true,
             mail_review: false,
             mail_read_review: false,
+            cors_origins: vec!["https://app.example.com".to_owned()],
             granted: BTreeSet::new(),
         };
         assert_eq!(parse(&serialize(&policy)), policy);

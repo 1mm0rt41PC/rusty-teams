@@ -214,6 +214,8 @@ pub struct McpView {
     gw_port_invalid: bool,
     gw_imap_port_input: Entity<InputState>,
     gw_imap_port_invalid: bool,
+    cors_input: Entity<InputState>,
+    cors_invalid: bool,
     search_input: Entity<InputState>,
     copied: Option<Copied>,
     install_states: Option<Vec<InstallState>>,
@@ -239,11 +241,16 @@ impl McpView {
         gw_imap_port_input.update(cx, |input, cx| {
             input.set_value(gateway.imap_port.to_string(), window, cx)
         });
+        let cors_input = cx.new(|cx| InputState::new(window, cx));
+        cors_input.update(cx, |input, cx| {
+            input.set_value(agent_api::policy(cx).cors_origins.join(", "), window, cx)
+        });
         let search_input = localized_input(|| tr("common.search"), window, cx);
         let mut subscriptions = vec![
             cx.subscribe_in(&port_input, window, Self::on_port_event),
             cx.subscribe_in(&gw_port_input, window, Self::on_gw_port_event),
             cx.subscribe_in(&gw_imap_port_input, window, Self::on_gw_imap_port_event),
+            cx.subscribe_in(&cors_input, window, Self::on_cors_event),
             cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
                     cx.notify();
@@ -262,6 +269,8 @@ impl McpView {
             gw_port_invalid: false,
             gw_imap_port_input,
             gw_imap_port_invalid: false,
+            cors_input,
+            cors_invalid: false,
             search_input,
             copied: None,
             install_states: None,
@@ -356,6 +365,52 @@ impl McpView {
             agent_api::update_gateway_config(cx, |config| config.imap_port = port);
         }
         cx.notify();
+    }
+
+    fn on_cors_event(
+        &mut self,
+        input: &Entity<InputState>,
+        event: &InputEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
+            return;
+        }
+        let origins: Vec<String> = input
+            .read(cx)
+            .value()
+            .split(',')
+            .map(str::trim)
+            .filter(|origin| !origin.is_empty())
+            .map(str::to_owned)
+            .collect();
+        let all_valid = origins.iter().all(|origin| valid_origin(origin));
+        self.cors_invalid = !all_valid;
+        if all_valid {
+            agent_api::update_policy(cx, move |policy| policy.cors_origins = origins);
+        }
+        cx.notify();
+    }
+
+    fn cors_section(&self, cx: &mut Context<Self>) -> Div {
+        let has_origins = !agent_api::policy(cx).cors_origins.is_empty();
+        v_flex()
+            .w_full()
+            .child(control_row(
+                tr("settings.mcp.cors"),
+                tr("settings.mcp.cors_detail"),
+                div()
+                    .w(px(360.))
+                    .flex_none()
+                    .child(Input::new(&self.cors_input)),
+            ))
+            .when(self.cors_invalid, |column| {
+                column.child(note_box(tr("settings.mcp.cors_invalid"), 4.))
+            })
+            .when(has_origins, |column| {
+                column.child(note_box(tr("settings.mcp.cors_warning"), 4.))
+            })
     }
 
     fn gateway_section(&self, cx: &mut Context<Self>) -> Div {
@@ -573,6 +628,21 @@ fn gw_invalid_note() -> Div {
         .child(tr("settings.mcp.port_invalid"))
 }
 
+/// A browser origin like `https://app.example.com`: a scheme and an authority, nothing more.
+fn valid_origin(origin: &str) -> bool {
+    let authority = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"));
+    match authority {
+        Some(authority) => {
+            !authority.is_empty()
+                && !authority.contains('/')
+                && !authority.contains(char::is_whitespace)
+        }
+        None => false,
+    }
+}
+
 /// A warning line for a gateway server that failed to start, labelled by protocol.
 fn gateway_warning(label: &str, status: &ServerStatus) -> Option<String> {
     match status {
@@ -659,6 +729,7 @@ impl Render for McpView {
             .w_full()
             .child(caption(tr("settings.caption.server")))
             .child(self.server_tab(cx))
+            .child(self.cors_section(cx))
             .child(caption(tr("settings.caption.access")))
             .child(self.access_tab(cx))
             .child(caption(tr("settings.caption.install")))

@@ -46,6 +46,9 @@ pub struct AgentPolicy {
     /// When set, reading mail (list, search, get) needs the user to allow it first; the
     /// allowance then lasts a short while before it must be granted again.
     pub mail_read_review: bool,
+    /// Extra browser origins allowed to reach the MCP server, on top of loopback. Empty means
+    /// loopback only (the safe default). Each is a full origin like `https://app.example.com`.
+    pub cors_origins: Vec<String>,
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
 }
@@ -66,6 +69,7 @@ impl Default for AgentPolicy {
             mail: false,
             mail_review: true,
             mail_read_review: true,
+            cors_origins: Vec::new(),
             granted: BTreeSet::new(),
         }
     }
