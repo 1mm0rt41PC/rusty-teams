@@ -1101,7 +1101,7 @@ impl McpView {
             Hsla,
             bool,
             fn(&mut AgentPolicy),
-        ); 7] = [
+        ); 8] = [
             (
                 "mcp-write",
                 tr("settings.mcp.write"),
@@ -1179,6 +1179,22 @@ impl McpView {
                 policy.mail,
                 |policy| policy.mail = !policy.mail,
             ),
+            (
+                "mcp-mail-review",
+                tr("settings.mcp.mail_review"),
+                if policy.mail_review {
+                    tr("settings.mcp.mail_review_on")
+                } else {
+                    tr("settings.mcp.mail_review_off")
+                },
+                if policy.mail_review {
+                    theme::text_muted()
+                } else {
+                    theme::amber()
+                },
+                policy.mail_review,
+                |policy| policy.mail_review = !policy.mail_review,
+            ),
         ];
         v_flex()
             .w_full()
@@ -1192,6 +1208,10 @@ impl McpView {
                     .filter_map(|(id, title, detail, color, on, flip)| {
                         // A personal account has only its chats here.
                         if personal && !matches!(id, "mcp-write" | "mcp-review") {
+                            return None;
+                        }
+                        // The mail review setting only matters once mail is allowed.
+                        if id == "mcp-mail-review" && !policy.mail {
                             return None;
                         }
                         let row = if id == "mcp-calendar-details" && !policy.calendar {
@@ -1222,6 +1242,59 @@ impl McpView {
                 },
                 4.,
             ))
+            .children(self.mail_review_section(cx))
+    }
+
+    /// Mailbox writes an agent proposed, waiting for the user to approve or discard them.
+    fn mail_review_section(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let pending = agent_api::mail::pending_mail(cx);
+        if pending.is_empty() {
+            return None;
+        }
+        let mut block = v_flex()
+            .w_full()
+            .mt(px(10.))
+            .gap(px(6.))
+            .child(
+                div()
+                    .px(px(ROW_INSET))
+                    .text_size(theme::text_small())
+                    .text_color(theme::text_faint())
+                    .child(tr("settings.mcp.mail_pending")),
+            );
+        for proposal in pending {
+            let approve_id: SharedString = format!("mail-approve-{}", proposal.id).into();
+            let discard_id: SharedString = format!("mail-discard-{}", proposal.id).into();
+            let approve_pid = proposal.id.clone();
+            let discard_pid = proposal.id.clone();
+            block = block.child(
+                h_flex()
+                    .w_full()
+                    .px(px(ROW_INSET))
+                    .py(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(theme::text_small())
+                            .text_color(theme::text_soft())
+                            .child(div().truncate().child(proposal.action.summary())),
+                    )
+                    .child(small_button(approve_id, tr("settings.mcp.mail_approve")).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            agent_api::mail::approve_mail(&approve_pid, cx)
+                        }),
+                    ))
+                    .child(small_button(discard_id, tr("settings.mcp.mail_discard")).on_click(
+                        cx.listener(move |_, _, _, cx| {
+                            agent_api::mail::discard_mail(&discard_pid, cx)
+                        }),
+                    )),
+            );
+        }
+        Some(block)
     }
 
     fn install_row(&self, index: usize, target: Target, cx: &mut Context<Self>) -> Div {

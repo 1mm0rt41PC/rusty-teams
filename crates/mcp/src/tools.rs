@@ -27,8 +27,8 @@ use store::{HIGHLIGHT_END, HIGHLIGHT_START, MessageRecord, RecentScope, Store};
 use crate::auth::Caller;
 use crate::history::{self, HistoryPage, HistoryReader, HistoryRequest};
 use crate::hub::{
-    AgentHub, FreeWritingAsk, MessageAction, NewProposal, NewReactionProposal, ProposalFile,
-    ProposalImage, ProposalMention,
+    AgentHub, FreeWritingAsk, MailAction, MessageAction, NewProposal, NewReactionProposal,
+    ProposalFile, ProposalImage, ProposalMention,
 };
 use crate::meetings::{
     CreateMeetingParams, FindAvailabilityParams, MEETINGS_DISABLED, availability_request,
@@ -104,6 +104,9 @@ pub struct MoveMailParams {
     pub message_id: String,
     /// Destination folder: a well-known name or a folder id from list_mail_folders.
     pub destination: String,
+    /// Your agent session id, so the user sees which agent asked when review is on.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -114,6 +117,9 @@ pub struct SendMailParams {
     pub subject: String,
     /// The plain-text body.
     pub body: String,
+    /// Your agent session id, so the user sees which agent asked when review is on.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -124,6 +130,9 @@ pub struct CreateDraftParams {
     pub subject: String,
     /// The plain-text body.
     pub body: String,
+    /// Your agent session id, so the user sees which agent asked when review is on.
+    #[serde(default)]
+    pub session_id: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -720,11 +729,12 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = false),
-        description = "Move a message to another folder by id. destination is a well-known name or a folder id. The move mints a new id, returned as \"id\". Needs the mail permission."
+        description = "Move a message to another folder by id. destination is a well-known name or a folder id. The move mints a new id, returned as \"id\". If mail review is on, it is not moved yet: the tool returns {\"state\":\"pending\",\"proposal_id\":...} and the user must approve it — watch for mail_resolved (outcome moved, or discarded/failed). Needs the mail permission."
     )]
     async fn move_mail(
         &self,
         Parameters(params): Parameters<MoveMailParams>,
+        client: Peer<RoleServer>,
     ) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
@@ -733,6 +743,19 @@ impl TeamsTools {
             ("message_id", &params.message_id),
             ("destination", &params.destination),
         ])?;
+        if self.hub.policy().mail_needs_review() {
+            let proposal = self.hub.propose_mail(
+                MailAction::Move {
+                    message_id: params.message_id.clone(),
+                    destination: params.destination.clone(),
+                },
+                self.agent(params.session_id.as_deref(), &client),
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
         let moved = self
             .source
             .move_mail(params.message_id, params.destination)
@@ -743,17 +766,32 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = false),
-        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject, body. It is sent right away. Needs the mail permission."
+        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject, body. Returns {\"state\":\"sent\"} when it went out. If mail review is on, it is not sent yet: the user must approve it first, and the tool returns {\"state\":\"pending\",\"proposal_id\":...} — follow it with wait_for_event and watch for mail_resolved (outcome sent, or discarded/failed). Needs the mail permission."
     )]
     async fn send_mail(
         &self,
         Parameters(params): Parameters<SendMailParams>,
+        client: Peer<RoleServer>,
     ) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
         }
         let recipients = clean_recipients(&params.to)?;
         ensure_short(&[("subject", &params.subject)])?;
+        if self.hub.policy().mail_needs_review() {
+            let proposal = self.hub.propose_mail(
+                MailAction::Send {
+                    to: recipients,
+                    subject: params.subject.clone(),
+                    body: params.body.clone(),
+                },
+                self.agent(params.session_id.as_deref(), &client),
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
         self.source
             .send_mail(recipients, params.subject, params.body)
             .await
@@ -763,11 +801,12 @@ impl TeamsTools {
 
     #[tool(
         annotations(read_only_hint = false, destructive_hint = false),
-        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject, body. The draft is not sent. Needs the mail permission."
+        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject, body. The draft is not sent. If mail review is on, it is not saved yet: the tool returns {\"state\":\"pending\",\"proposal_id\":...} and the user must approve it — watch for mail_resolved (outcome drafted, or discarded/failed). Needs the mail permission."
     )]
     async fn create_draft(
         &self,
         Parameters(params): Parameters<CreateDraftParams>,
+        client: Peer<RoleServer>,
     ) -> Result<String, String> {
         if !self.hub.policy().can_mail() {
             return Err(MAIL_DISABLED.to_owned());
@@ -779,6 +818,20 @@ impl TeamsTools {
             _ => Vec::new(),
         };
         ensure_short(&[("subject", &params.subject)])?;
+        if self.hub.policy().mail_needs_review() {
+            let proposal = self.hub.propose_mail(
+                MailAction::Draft {
+                    to: recipients,
+                    subject: params.subject.clone(),
+                    body: params.body.clone(),
+                },
+                self.agent(params.session_id.as_deref(), &client),
+                params.session_id,
+            )?;
+            return Ok(render(
+                json!({ "state": "pending", "proposal_id": proposal.id }),
+            ));
+        }
         let draft = self
             .source
             .create_draft(recipients, params.subject, params.body)

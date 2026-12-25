@@ -112,6 +112,14 @@ const EVENT_TYPES: &[EventType] = &[
         conversation_filter: false,
         payload_schema: meeting_payload,
     },
+    EventType {
+        name: "teams.mail_resolved",
+        title: "Mail proposal resolved",
+        description: "The user approved or discarded a proposed mailbox write (send, draft or move). outcome is sent, drafted, moved, discarded or failed.",
+        kind: "mail_resolved",
+        conversation_filter: false,
+        payload_schema: mail_payload,
+    },
 ];
 
 impl EventType {
@@ -265,6 +273,17 @@ fn meeting_payload() -> Value {
     })
 }
 
+fn mail_payload() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "proposal_id": {"type": "string"},
+            "outcome": {"type": "string"}
+        },
+        "required": ["proposal_id", "outcome"]
+    })
+}
+
 fn kind_name(kind: &EventKind) -> &'static str {
     match kind {
         EventKind::NewMessage { .. } => "message_received",
@@ -277,6 +296,7 @@ fn kind_name(kind: &EventKind) -> &'static str {
         EventKind::ReactionChanged { .. } => "reaction_changed",
         EventKind::FreeWritingChanged { .. } => "free_writing_changed",
         EventKind::MeetingResolved { .. } => "meeting_resolved",
+        EventKind::MailResolved { .. } => "mail_resolved",
     }
 }
 

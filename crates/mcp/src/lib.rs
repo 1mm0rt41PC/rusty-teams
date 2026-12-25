@@ -14,8 +14,9 @@ mod source;
 mod tools;
 
 pub use hub::{
-    AgentHub, AppSession, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk,
-    MeetingOutcome, MeetingProposal, MessageAction, NewProposal, NewReactionProposal, Outcome,
+    AgentHub, AppSession, CaptionLine, Event, EventKind, FreeWriting, FreeWritingAsk, MailAction,
+    MailOutcome, MailProposal, MeetingOutcome, MeetingProposal, MessageAction, NewProposal,
+    NewReactionProposal, Outcome,
     Proposal, ProposalFile, ProposalImage, ProposalMention, ReactionOutcome, ReactionProposal,
     Revision, UiEvent, Wakeup, stored_attachments,
 };

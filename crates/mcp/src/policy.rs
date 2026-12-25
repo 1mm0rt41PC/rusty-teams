@@ -41,6 +41,8 @@ pub struct AgentPolicy {
     pub meetings: bool,
     /// Mail (read, search, move, send, draft) through the Outlook token.
     pub mail: bool,
+    /// When set, mailbox writes (send, draft, move) wait for the user to approve them.
+    pub mail_review: bool,
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
 }
@@ -59,6 +61,7 @@ impl Default for AgentPolicy {
             transcripts: false,
             meetings: false,
             mail: false,
+            mail_review: true,
             granted: BTreeSet::new(),
         }
     }
@@ -88,6 +91,11 @@ impl AgentPolicy {
 
     pub fn can_mail(&self) -> bool {
         self.enabled && self.mail
+    }
+
+    /// Whether a mailbox write should be proposed for the user's review first.
+    pub fn mail_needs_review(&self) -> bool {
+        self.mail_review
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {

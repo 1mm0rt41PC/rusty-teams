@@ -4,6 +4,7 @@ mod demo;
 pub mod extras;
 pub mod files;
 pub mod image_scale;
+pub mod mail;
 pub mod mail_gateway;
 pub mod meetings;
 pub mod pending;
@@ -82,6 +83,7 @@ pub struct AgentApi {
     reinstall_note: Option<String>,
     demo: bool,
     announced_meetings: HashSet<String>,
+    announced_mail: HashSet<String>,
     revision_watchers: HashMap<String, Task<()>>,
     personal_messages: bridge::PersonalMessages,
     gateway: Option<mailgw::GatewayHandle>,
@@ -203,6 +205,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         reinstall_note: None,
         demo,
         announced_meetings: HashSet::new(),
+        announced_mail: HashSet::new(),
         revision_watchers: HashMap::new(),
         personal_messages: bridge::PersonalMessages::from_now(),
         gateway: None,
@@ -992,6 +995,13 @@ impl AgentApi {
                 meetings::announce(proposal, cx);
             }
             self.announced_meetings = pending.into_iter().map(|proposal| proposal.id).collect();
+        }
+        if matches!(event, mcp::UiEvent::MailProposalsChanged) {
+            let pending = self.hub.pending_mail();
+            for proposal in mail::unannounced(&self.announced_mail, &pending) {
+                mail::announce(proposal, cx);
+            }
+            self.announced_mail = pending.into_iter().map(|proposal| proposal.id).collect();
         }
         if let mcp::UiEvent::ReactionProposalChanged(reaction) = &event
             && let Some(excerpt) = pending::reacted_excerpt(
