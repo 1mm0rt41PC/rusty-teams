@@ -100,6 +100,52 @@ async fn accept_loop<S: MailSender>(
     }
 }
 
+/// Bind `addr` and start serving read-only IMAP in the background, returning a
+/// handle that stops it when dropped. Like [`start`] but for the IMAP side;
+/// `addr` must be loopback and this must run within a Tokio runtime.
+pub async fn start_imap<S: crate::imap::MailStore>(
+    addr: SocketAddr,
+    credentials: Credentials,
+    store: S,
+) -> std::io::Result<GatewayHandle> {
+    let listener = TcpListener::bind(addr).await?;
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    tokio::spawn(imap_accept_loop(listener, credentials, store, shutdown_rx));
+    Ok(GatewayHandle {
+        shutdown: Some(shutdown_tx),
+    })
+}
+
+async fn imap_accept_loop<S: crate::imap::MailStore>(
+    listener: TcpListener,
+    credentials: Credentials,
+    store: S,
+    mut shutdown: oneshot::Receiver<()>,
+) {
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => return,
+            accepted = listener.accept() => match accepted {
+                Ok((stream, _peer)) => {
+                    let credentials = credentials.clone();
+                    let store = store.clone();
+                    tokio::spawn(async move {
+                        if let Err(error) =
+                            crate::imap::serve_imap_connection(stream, &credentials, &store).await
+                        {
+                            log::debug!("mailgw: imap connection ended: {error}");
+                        }
+                    });
+                }
+                Err(error) => {
+                    log::warn!("mailgw: imap accept failed: {error}");
+                    return;
+                }
+            },
+        }
+    }
+}
+
 #[derive(Default)]
 struct Session {
     authenticated: bool,
