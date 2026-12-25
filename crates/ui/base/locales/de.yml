@@ -512,6 +512,8 @@ settings:
     installing: "Wird installiert..."
     kind_group: "Gruppe"
     kind_meeting: "Besprechung"
+    mail: "Mail"
+    mail_detail: "Mail über Ihr Postfach lesen, durchsuchen, verschieben und senden. Eine Ganz-Postfach-Fläche, standardmäßig aus."
     meetings: "Besprechungen organisieren"
     meetings_off: "Ohne Prüfung: Agenten erstellen Besprechungen und laden sofort Personen ein"
     meetings_on: "Frei/Gebucht-Status der Personen, Besprechungskarte im Kalender. Sie erstellen sie"

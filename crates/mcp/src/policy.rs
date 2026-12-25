@@ -39,6 +39,8 @@ pub struct AgentPolicy {
     pub calendar_details: bool,
     pub transcripts: bool,
     pub meetings: bool,
+    /// Mail (read, search, move, send, draft) through the Outlook token.
+    pub mail: bool,
     /// Conversations with a running write window: readable and writable while it lasts.
     pub granted: BTreeSet<String>,
 }
@@ -56,6 +58,7 @@ impl Default for AgentPolicy {
             calendar_details: false,
             transcripts: false,
             meetings: false,
+            mail: false,
             granted: BTreeSet::new(),
         }
     }
@@ -81,6 +84,10 @@ impl AgentPolicy {
 
     pub fn can_organize_meetings(&self) -> bool {
         self.enabled && self.meetings
+    }
+
+    pub fn can_mail(&self) -> bool {
+        self.enabled && self.mail
     }
 
     pub fn can_read_any_kind(&self, conversation_id: &str) -> bool {

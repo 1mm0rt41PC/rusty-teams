@@ -512,6 +512,8 @@ settings:
     installing: "Installation..."
     kind_group: "Groupe"
     kind_meeting: "Réunion"
+    mail: "Mail"
+    mail_detail: "Lire, chercher, déplacer et envoyer du courrier via votre boîte. Surface boîte entière, désactivée par défaut."
     meetings: "Organiser des réunions"
     meetings_off: "Sans vérification : les agents créent des réunions et invitent des personnes immédiatement"
     meetings_on: "Disponibilité des personnes, carte de réunion dans Calendrier. Vous la créez"

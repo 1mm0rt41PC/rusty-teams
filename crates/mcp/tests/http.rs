@@ -894,6 +894,10 @@ async fn lists_all_tools_and_marks_reads_read_only() {
             "remove_reaction",
             "create_meeting",
             "schedule_wakeup",
+            "move_mail",
+            "send_mail",
+            "create_draft",
+            "create_mail_folder",
         ]
         .contains(&tool.name.as_ref());
         assert_eq!(read_only == Some(true), !writes, "{}", tool.name);
@@ -912,21 +916,30 @@ async fn lists_all_tools_and_marks_reads_read_only() {
         names,
         [
             "add_reaction",
+            "create_draft",
+            "create_mail_folder",
             "create_meeting",
             "delete_message",
             "edit_message",
             "find_availability",
             "get_file",
             "get_image",
+            "get_mail",
             "get_transcript",
             "list_channels",
             "list_chats",
+            "list_mail",
+            "list_mail_folder_paths",
+            "list_mail_folders",
             "list_meetings",
+            "move_mail",
             "read_messages",
             "recent_messages",
             "remove_reaction",
             "schedule_wakeup",
+            "search_mail",
             "search_messages",
+            "send_mail",
             "wait_for_event",
             "write_message"
         ]

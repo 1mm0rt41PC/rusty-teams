@@ -512,6 +512,8 @@ settings:
     installing: "Installing..."
     kind_group: "Group"
     kind_meeting: "Meeting"
+    mail: "Mail"
+    mail_detail: "Read, search, move and send mail through your mailbox. A whole-mailbox surface, off by default."
     meetings: "Organize meetings"
     meetings_off: "Without review: agents create meetings and invite people right away"
     meetings_on: "Free/busy of people, meeting card in Calendar. You create it"

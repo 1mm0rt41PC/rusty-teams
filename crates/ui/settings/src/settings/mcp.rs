@@ -1101,7 +1101,7 @@ impl McpView {
             Hsla,
             bool,
             fn(&mut AgentPolicy),
-        ); 6] = [
+        ); 7] = [
             (
                 "mcp-write",
                 tr("settings.mcp.write"),
@@ -1170,6 +1170,14 @@ impl McpView {
                 theme::amber(),
                 policy.transcripts,
                 |policy| policy.transcripts = !policy.transcripts,
+            ),
+            (
+                "mcp-mail",
+                tr("settings.mcp.mail"),
+                tr("settings.mcp.mail_detail"),
+                theme::amber(),
+                policy.mail,
+                |policy| policy.mail = !policy.mail,
             ),
         ];
         v_flex()

@@ -73,6 +73,64 @@ const PROGRESS_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_PROPOSAL_CHARACTERS: usize = 20_000;
 const MAX_POST_SUBJECT_CHARACTERS: usize = 255;
 const MAX_ARGUMENT_CHARACTERS: usize = 2_000;
+const MAIL_DISABLED: &str = "mail is turned off (enable it in rusty-teams Settings > MCP)";
+const DEFAULT_MAIL_ROWS: u32 = 15;
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct ListMailParams {
+    /// Folder to read: a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id from list_mail_folders. Default inbox.
+    pub folder: Option<String>,
+    /// How many newest messages to return. Default 15, max 50.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SearchMailParams {
+    /// Words to search for across the whole mailbox. Every word is a prefix match.
+    pub query: String,
+    /// How many results to return. Default 15, max 50.
+    pub limit: Option<u32>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct GetMailParams {
+    /// Message id from list_mail or search_mail.
+    pub message_id: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct MoveMailParams {
+    /// Message id from list_mail or search_mail. The move mints a new id, returned as "id".
+    pub message_id: String,
+    /// Destination folder: a well-known name or a folder id from list_mail_folders.
+    pub destination: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct SendMailParams {
+    /// Recipient SMTP addresses.
+    pub to: Vec<String>,
+    /// The subject line.
+    pub subject: String,
+    /// The plain-text body.
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateDraftParams {
+    /// Recipient SMTP addresses. Optional: a draft can be left without recipients.
+    pub to: Option<Vec<String>>,
+    /// The subject line.
+    pub subject: String,
+    /// The plain-text body.
+    pub body: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct CreateMailFolderParams {
+    /// Display name of the new top-level mail folder.
+    pub name: String,
+}
 const MAX_PROPOSAL_MENTIONS: usize = 20;
 const MAX_PROPOSAL_IMAGES: usize = 4;
 const MAX_PROPOSAL_FILES: usize = 4;
@@ -429,6 +487,46 @@ fn failure(error: impl std::fmt::Display) -> String {
     error.to_string()
 }
 
+fn looks_like_email(address: &str) -> bool {
+    if address.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let mut parts = address.split('@');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(local), Some(domain), None) => {
+            !local.is_empty()
+                && domain.contains('.')
+                && !domain.starts_with('.')
+                && !domain.ends_with('.')
+        }
+        _ => false,
+    }
+}
+
+fn clean_recipients(addresses: &[String]) -> Result<Vec<String>, String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut recipients = Vec::new();
+    for address in addresses {
+        let address = address.trim();
+        if address.is_empty() {
+            continue;
+        }
+        if !looks_like_email(address) || address.chars().count() > MAX_ARGUMENT_CHARACTERS {
+            return Err(format!("not a valid email address: {address}"));
+        }
+        if seen.insert(address.to_owned()) {
+            recipients.push(address.to_owned());
+        }
+    }
+    if recipients.is_empty() {
+        return Err("to has no valid address".to_owned());
+    }
+    if recipients.len() > 20 {
+        return Err("too many recipients (max 20)".to_owned());
+    }
+    Ok(recipients)
+}
+
 fn authenticated_caller(context: &RequestContext<RoleServer>) -> Caller {
     context
         .extensions
@@ -530,6 +628,183 @@ impl TeamsTools {
             }
         }
         Ok(render(json!({ "channels": channels })))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List the top-level mail folders of the signed-in mailbox, each with its id, display name and total/unread counts. Use a folder id with list_mail. Needs the mail permission."
+    )]
+    async fn list_mail_folders(&self) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folders = self.source.mail_folders().await.map_err(failure)?;
+        Ok(render(folders))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List every mail folder including nested ones, each with its full path (like /Parent/Child/), id, total and unread counts. Needs the mail permission."
+    )]
+    async fn list_mail_folder_paths(&self) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folders = self.source.mail_folder_tree().await.map_err(failure)?;
+        Ok(render(folders))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "List the newest messages of one mail folder, newest first: id, subject, from, to, received (RFC 3339), is_read, has_attachments, preview, web_link - no body. Use get_mail for the full text. folder is a well-known name (inbox, archive, drafts, sentitems, deleteditems, junkemail) or a folder id; default inbox. Needs the mail permission."
+    )]
+    async fn list_mail(
+        &self,
+        Parameters(params): Parameters<ListMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let folder = params.folder.unwrap_or_else(|| "inbox".to_owned());
+        ensure_short(&[("folder", &folder)])?;
+        let rows = self
+            .source
+            .list_mail(folder, params.limit.unwrap_or(DEFAULT_MAIL_ROWS))
+            .await
+            .map_err(failure)?;
+        Ok(render(rows))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "Full-text search across the whole mailbox, every word a prefix match. Scope a word with from:, to:, subject:, received:, hasattachments:. Returns the same summary rows as list_mail, no body. Needs the mail permission."
+    )]
+    async fn search_mail(
+        &self,
+        Parameters(params): Parameters<SearchMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("query", &params.query)])?;
+        if params.query.trim().is_empty() {
+            return Err("query is empty".to_owned());
+        }
+        let rows = self
+            .source
+            .search_mail(params.query, params.limit.unwrap_or(DEFAULT_MAIL_ROWS))
+            .await
+            .map_err(failure)?;
+        Ok(render(rows))
+    }
+
+    #[tool(
+        annotations(read_only_hint = true),
+        description = "Read one message in full by its id (from list_mail or search_mail): the summary fields plus body (readable text) and folder_id. Needs the mail permission."
+    )]
+    async fn get_mail(
+        &self,
+        Parameters(params): Parameters<GetMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("message_id", &params.message_id)])?;
+        let message = self
+            .source
+            .get_mail(params.message_id)
+            .await
+            .map_err(failure)?;
+        Ok(render(message))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Move a message to another folder by id. destination is a well-known name or a folder id. The move mints a new id, returned as \"id\". Needs the mail permission."
+    )]
+    async fn move_mail(
+        &self,
+        Parameters(params): Parameters<MoveMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[
+            ("message_id", &params.message_id),
+            ("destination", &params.destination),
+        ])?;
+        let moved = self
+            .source
+            .move_mail(params.message_id, params.destination)
+            .await
+            .map_err(failure)?;
+        Ok(render(moved))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Send a plain-text mail from the user's mailbox and save it to Sent Items: to (SMTP addresses), subject, body. It is sent right away. Needs the mail permission."
+    )]
+    async fn send_mail(
+        &self,
+        Parameters(params): Parameters<SendMailParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let recipients = clean_recipients(&params.to)?;
+        ensure_short(&[("subject", &params.subject)])?;
+        self.source
+            .send_mail(recipients, params.subject, params.body)
+            .await
+            .map_err(failure)?;
+        Ok(render(json!({ "state": "sent" })))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Create a draft (an unsent message) in the Drafts folder and return its id: to (SMTP addresses, optional), subject, body. The draft is not sent. Needs the mail permission."
+    )]
+    async fn create_draft(
+        &self,
+        Parameters(params): Parameters<CreateDraftParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        let recipients = match params.to {
+            Some(to) if to.iter().any(|address| !address.trim().is_empty()) => {
+                clean_recipients(&to)?
+            }
+            _ => Vec::new(),
+        };
+        ensure_short(&[("subject", &params.subject)])?;
+        let draft = self
+            .source
+            .create_draft(recipients, params.subject, params.body)
+            .await
+            .map_err(failure)?;
+        Ok(render(draft))
+    }
+
+    #[tool(
+        annotations(read_only_hint = false, destructive_hint = false),
+        description = "Create a top-level mail folder and return its id and name, to file messages into with move_mail. Needs the mail permission."
+    )]
+    async fn create_mail_folder(
+        &self,
+        Parameters(params): Parameters<CreateMailFolderParams>,
+    ) -> Result<String, String> {
+        if !self.hub.policy().can_mail() {
+            return Err(MAIL_DISABLED.to_owned());
+        }
+        ensure_short(&[("name", &params.name)])?;
+        let folder = self
+            .source
+            .create_mail_folder(params.name)
+            .await
+            .map_err(failure)?;
+        Ok(render(folder))
     }
 
     #[tool(

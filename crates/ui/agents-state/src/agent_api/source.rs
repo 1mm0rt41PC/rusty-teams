@@ -417,6 +417,92 @@ impl TeamsSource for AppSource {
             Ok(meeting_transcript(transcript))
         })
     }
+
+    fn mail_folders(&self) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .mail_folders()
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn mail_folder_tree(&self) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .mail_folder_tree()
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn list_mail(&self, folder: String, top: u32) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .list_mail(&folder, top)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn search_mail(&self, query: String, top: u32) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .search_mail(&query, top)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn get_mail(&self, id: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .get_mail(&id)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn move_mail(&self, id: String, destination: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .move_mail(&id, &destination)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn send_mail(&self, to: Vec<String>, subject: String, body: String) -> SourceFuture<'_, ()> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .send_mail(&to, &subject, &body)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn create_draft(
+        &self,
+        to: Vec<String>,
+        subject: String,
+        body: String,
+    ) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .create_draft(&to, &subject, &body)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
+
+    fn create_mail_folder(&self, name: String) -> SourceFuture<'_, serde_json::Value> {
+        Box::pin(async move {
+            self.mail_graph()?
+                .create_mail_folder(&name)
+                .await
+                .map_err(|error| SourceError::Failed(error.to_string()))
+        })
+    }
 }
 
 fn meeting_transcript(transcript: chatsvc::MeetingTranscript) -> Transcript {
