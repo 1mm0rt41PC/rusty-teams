@@ -4,6 +4,7 @@ mod content;
 mod error;
 mod files;
 mod library;
+mod mail;
 mod mailbox;
 mod models;
 mod outgoing;
@@ -25,6 +26,9 @@ pub use files::{
     next_expected_start, percent_done, share_id,
 };
 pub use library::DriveEntry;
+pub use mail::{
+    InboxMail, MailMessage, OutgoingAttachment, OutgoingMessage, sendmail_body, sendmail_rich_body,
+};
 pub use mailbox::{
     AutomaticRepliesSetting, AutomaticRepliesStatus, ExternalAudience, MailboxDateTime,
     MailboxSettings, MailboxWorkingHours, OutlookCategory, automatic_replies_body,

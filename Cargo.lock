@@ -349,8 +349,10 @@ dependencies = [
  "chrono",
  "futures-util",
  "gpui-kit",
+ "graph",
  "image",
  "log",
+ "mailgw",
  "mcp",
  "serde",
  "serde_json",
@@ -4810,6 +4812,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hashify"
+version = "0.2.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "dd1246c0e5493286aeb2dde35b1f4eb9c4ce00e628641210a5e553fc001a1f26"
+dependencies = [
+ "indexmap",
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
+
+[[package]]
 name = "hashlink"
 version = "0.12.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6032,6 +6046,26 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6a1b95cd5421ec55b445b5ae102f5ea0e768de1f82bd3001e11f426c269c3aea"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mail-parser"
+version = "0.11.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4ec00bda90c6e645a54506c630c2820cd6b1890cfd2b0a169b50f74b2b8c7c86"
+dependencies = [
+ "hashify",
+]
+
+[[package]]
+name = "mailgw"
+version = "0.12.0"
+dependencies = [
+ "base64 0.22.1",
+ "log",
+ "mail-parser",
+ "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

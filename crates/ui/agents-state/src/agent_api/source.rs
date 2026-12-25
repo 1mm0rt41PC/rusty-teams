@@ -26,6 +26,7 @@ use crate::backend::Engine;
 const DETAIL_REQUESTS: usize = 6;
 const IMAGE_WAIT: Duration = Duration::from_secs(10);
 const GUEST_ORG_NO_CALENDAR: &str = "the calendar is not available while a guest org is open";
+const GUEST_ORG_NO_MAIL: &str = "mail is not available while a guest org is open";
 
 pub struct AppSource {
     store: Arc<Store>,
@@ -52,6 +53,41 @@ impl AppSource {
 
     fn engine(&self) -> Result<&Arc<Engine>, SourceError> {
         self.engine.get().ok_or(SourceError::NotConnected)
+    }
+
+    /// The Outlook mailbox of the open org, reached with the in-page token. A
+    /// guest has no mailbox in the host org, so a guest org has none.
+    fn mail_graph(&self) -> Result<graph::Graph, SourceError> {
+        let session = self.engine()?.remote().session();
+        if session.tenant().is_some() {
+            return Err(SourceError::Failed(GUEST_ORG_NO_MAIL.to_owned()));
+        }
+        Ok(graph::Graph::new(session.clone()))
+    }
+
+    /// Send a message assembled by the local mail gateway (Cc/Bcc, an HTML body
+    /// and attachments), through the signed-in mailbox.
+    pub async fn send_outgoing(&self, message: &graph::OutgoingMessage) -> Result<(), SourceError> {
+        self.mail_graph()?
+            .send_message(message)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// The INBOX summary rows (newest first) for the local IMAP gateway.
+    pub async fn list_inbox(&self) -> Result<serde_json::Value, SourceError> {
+        self.mail_graph()?
+            .list_mail("inbox", 50)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// The raw MIME of one message, for the IMAP gateway's body fetch.
+    pub async fn mail_mime(&self, id: &str) -> Result<Vec<u8>, SourceError> {
+        self.mail_graph()?
+            .mail_mime(id)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
     }
 
     /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.

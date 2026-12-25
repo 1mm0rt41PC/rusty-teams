@@ -4,6 +4,7 @@ mod demo;
 pub mod extras;
 pub mod files;
 pub mod image_scale;
+pub mod mail_gateway;
 pub mod meetings;
 pub mod pending;
 pub mod source;
@@ -83,6 +84,12 @@ pub struct AgentApi {
     announced_meetings: HashSet<String>,
     revision_watchers: HashMap<String, Task<()>>,
     personal_messages: bridge::PersonalMessages,
+    gateway: Option<mailgw::GatewayHandle>,
+    gateway_status: ServerStatus,
+    imap: Option<mailgw::GatewayHandle>,
+    imap_status: ServerStatus,
+    gateway_generation: u64,
+    gateway_config: mail_gateway::MailGatewayConfig,
 }
 
 struct AgentApiHandle(Entity<AgentApi>);
@@ -179,6 +186,7 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
     let hub = AgentHub::new(store.clone(), policy, ui);
     let token = mcp::load_or_create_token(&store).unwrap_or_default();
     let source = Arc::new(AppSource::new(store.clone()));
+    let gateway_config = mail_gateway::load_config(&store);
     let seen_proposals = pending::decode_seen(store.meta(SEEN_PROPOSALS_KEY).ok().flatten());
     let api = cx.new(|_| AgentApi {
         hub,
@@ -197,6 +205,12 @@ pub fn init(store: Arc<Store>, demo: bool, cx: &mut App) {
         announced_meetings: HashSet::new(),
         revision_watchers: HashMap::new(),
         personal_messages: bridge::PersonalMessages::from_now(),
+        gateway: None,
+        gateway_status: ServerStatus::Off,
+        imap: None,
+        imap_status: ServerStatus::Off,
+        gateway_generation: 0,
+        gateway_config,
     });
     bridge::drain_ui_events(receiver, api.downgrade(), cx);
     api.update(cx, |api, cx| {
@@ -250,10 +264,13 @@ fn engine_ready(app: &Entity<AppState>, cx: &mut App) {
     let Some(api) = handle(cx) else {
         return;
     };
-    let api = api.read(cx);
-    if api.source.set_engine(engine.clone(), files_folder) {
-        bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+    {
+        let api = api.read(cx);
+        if api.source.set_engine(engine.clone(), files_folder) {
+            bridge::spawn_message_bridge(engine, api.hub.clone(), api.source.clone());
+        }
     }
+    api.update(cx, |api, cx| api.sync_gateway(cx));
 }
 
 pub fn handle(cx: &App) -> Option<Entity<AgentApi>> {
@@ -353,6 +370,43 @@ pub fn update_policy(cx: &mut App, change: impl FnOnce(&mut AgentPolicy)) {
     if let Some(api) = handle(cx) {
         api.update(cx, |api, cx| api.update_policy(change, cx));
     }
+}
+
+pub fn gateway_config(cx: &App) -> mail_gateway::MailGatewayConfig {
+    handle(cx)
+        .map(|api| api.read(cx).gateway_config.clone())
+        .unwrap_or_default()
+}
+
+pub fn gateway_status(cx: &App) -> ServerStatus {
+    handle(cx)
+        .map(|api| api.read(cx).gateway_status.clone())
+        .unwrap_or(ServerStatus::Off)
+}
+
+pub fn gateway_imap_status(cx: &App) -> ServerStatus {
+    handle(cx)
+        .map(|api| api.read(cx).imap_status.clone())
+        .unwrap_or(ServerStatus::Off)
+}
+
+pub fn update_gateway_config(
+    cx: &mut App,
+    change: impl FnOnce(&mut mail_gateway::MailGatewayConfig),
+) {
+    if let Some(api) = handle(cx) {
+        api.update(cx, |api, cx| {
+            let mut config = api.gateway_config.clone();
+            change(&mut config);
+            api.set_gateway_config(config, cx);
+        });
+    }
+}
+
+pub fn regenerate_gateway_password(cx: &mut App) {
+    update_gateway_config(cx, |config| {
+        config.password = mail_gateway::generate_password();
+    });
 }
 
 pub fn proposal(conversation_id: &str, cx: &App) -> Option<ProposalEntry> {
@@ -1010,6 +1064,138 @@ impl AgentApi {
             drop(runtime::spawn(server.shutdown()));
         }
         self.status = ServerStatus::Off;
+        cx.notify();
+    }
+
+    pub fn gateway_config(&self) -> &mail_gateway::MailGatewayConfig {
+        &self.gateway_config
+    }
+
+    pub fn gateway_status(&self) -> &ServerStatus {
+        &self.gateway_status
+    }
+
+    pub fn imap_status(&self) -> &ServerStatus {
+        &self.imap_status
+    }
+
+    /// Replace the gateway config, persist it, and apply it (start/stop/restart).
+    pub fn set_gateway_config(
+        &mut self,
+        config: mail_gateway::MailGatewayConfig,
+        cx: &mut Context<Self>,
+    ) {
+        self.gateway_config = config;
+        mail_gateway::save_config(&self.store, &self.gateway_config);
+        self.sync_gateway(cx);
+    }
+
+    /// Start, restart or stop the local mail gateway (SMTP + IMAP) to match the
+    /// current config. Dropping a previous handle stops the old server.
+    fn sync_gateway(&mut self, cx: &mut Context<Self>) {
+        self.gateway_generation += 1;
+        let generation = self.gateway_generation;
+        let previous_smtp = self.gateway.take();
+        let previous_imap = self.imap.take();
+        if self.demo || !self.gateway_config.enabled {
+            self.gateway_status = ServerStatus::Off;
+            self.imap_status = ServerStatus::Off;
+            cx.notify();
+            return;
+        }
+        let credentials = self.gateway_config.credentials();
+
+        let smtp_port = self.gateway_config.port;
+        let sender = mail_gateway::GatewaySender::new(self.source.clone());
+        let smtp_addr = std::net::SocketAddr::from(([127, 0, 0, 1], smtp_port));
+        self.gateway_status = ServerStatus::Starting;
+        let smtp_creds = credentials.clone();
+        let receiver = runtime::spawn(async move {
+            if let Some(previous) = previous_smtp {
+                previous.shutdown().await;
+            }
+            mailgw::start(smtp_addr, smtp_creds, sender).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.finish_gateway_start(generation, smtp_port, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+
+        let imap_port = self.gateway_config.imap_port;
+        let store = mail_gateway::GatewayStore::new(self.source.clone());
+        let imap_addr = std::net::SocketAddr::from(([127, 0, 0, 1], imap_port));
+        self.imap_status = ServerStatus::Starting;
+        let receiver = runtime::spawn(async move {
+            if let Some(previous) = previous_imap {
+                previous.shutdown().await;
+            }
+            mailgw::start_imap(imap_addr, credentials, store).await
+        });
+        cx.spawn(async move |this, cx| {
+            let Ok(result) = receiver.await else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.finish_imap_start(generation, imap_port, result, cx)
+            })
+            .ok();
+        })
+        .detach();
+
+        cx.notify();
+    }
+
+    fn finish_gateway_start(
+        &mut self,
+        generation: u64,
+        port: u16,
+        result: std::io::Result<mailgw::GatewayHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.gateway_generation {
+            drop(result.ok());
+            return;
+        }
+        self.gateway_status = match result {
+            Ok(handle) => {
+                self.gateway = Some(handle);
+                ServerStatus::Running(port)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                ServerStatus::PortInUse(port)
+            }
+            Err(error) => ServerStatus::Failed(error.to_string()),
+        };
+        cx.notify();
+    }
+
+    fn finish_imap_start(
+        &mut self,
+        generation: u64,
+        port: u16,
+        result: std::io::Result<mailgw::GatewayHandle>,
+        cx: &mut Context<Self>,
+    ) {
+        if generation != self.gateway_generation {
+            drop(result.ok());
+            return;
+        }
+        self.imap_status = match result {
+            Ok(handle) => {
+                self.imap = Some(handle);
+                ServerStatus::Running(port)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                ServerStatus::PortInUse(port)
+            }
+            Err(error) => ServerStatus::Failed(error.to_string()),
+        };
         cx.notify();
     }
 
