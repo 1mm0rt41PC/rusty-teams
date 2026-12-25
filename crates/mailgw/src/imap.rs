@@ -94,7 +94,24 @@ pub struct Address {
 }
 
 // Plain LOGIN is accepted because the server is loopback-only; no LOGINDISABLED.
-const CAPABILITY: &str = "IMAP4rev1 AUTH=PLAIN";
+// No AUTH= mechanism is advertised, so clients use LOGIN (we do not implement SASL).
+const CAPABILITY: &str = "IMAP4rev1";
+
+/// Longest command line accepted; bounds memory for a client that never sends a
+/// newline. Generous for a FETCH set, far below anything a real client needs.
+const MAX_COMMAND_LINE: usize = 64 * 1024;
+
+/// Append text to a byte response. The response is bytes, not a `String`, so a
+/// `BODY[]` literal can carry the raw (possibly non-UTF-8) MIME verbatim.
+trait PushStr {
+    fn push_str(&mut self, text: &str);
+}
+
+impl PushStr for Vec<u8> {
+    fn push_str(&mut self, text: &str) {
+        self.extend_from_slice(text.as_bytes());
+    }
+}
 
 /// Serve one IMAP connection until the client logs out or disconnects. `stream`
 /// must be a loopback connection; the caller enforces that.
@@ -120,6 +137,11 @@ pub async fn serve_imap_connection<S: MailStore>(
         if read == 0 {
             return Ok(()); // client disconnected
         }
+        if line.len() > MAX_COMMAND_LINE {
+            write.write_all(b"* BAD command line too long\r\n").await?;
+            write.flush().await?;
+            continue;
+        }
         let command = line.trim_end_matches(['\r', '\n']);
         let Some((tag, rest)) = split_tag(command) else {
             // A line with no tag is a protocol error we cannot attribute.
@@ -127,10 +149,10 @@ pub async fn serve_imap_connection<S: MailStore>(
             write.flush().await?;
             continue;
         };
-        let mut response = String::new();
+        let mut response: Vec<u8> = Vec::new();
         let keep_open =
             handle_command(tag, rest, credentials, store, &mut session, &mut response).await;
-        write.write_all(response.as_bytes()).await?;
+        write.write_all(&response).await?;
         write.flush().await?;
         if !keep_open {
             return Ok(());
@@ -160,7 +182,7 @@ async fn handle_command<S: MailStore>(
     credentials: &Credentials,
     store: &S,
     session: &mut Session,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) -> bool {
     let (word, args) = split_word(rest);
     let word = word.to_ascii_uppercase();
@@ -244,7 +266,7 @@ fn handle_login(
     args: &str,
     credentials: &Credentials,
     session: &mut Session,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     let (user, rest) = parse_astring(args);
     let (pass, _) = parse_astring(rest.trim_start());
@@ -259,7 +281,7 @@ fn handle_login(
     }
 }
 
-async fn handle_list<S: MailStore>(tag: &str, word: &str, store: &S, out: &mut String) {
+async fn handle_list<S: MailStore>(tag: &str, word: &str, store: &S, out: &mut Vec<u8>) {
     match store.folders().await {
         Ok(folders) => {
             for folder in &folders {
@@ -280,7 +302,7 @@ async fn handle_select<S: MailStore>(
     args: &str,
     store: &S,
     session: &mut Session,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     let Some(name) = parse_astring(args).0 else {
         out.push_str(&format!("{tag} BAD {word} needs a mailbox\r\n"));
@@ -305,7 +327,7 @@ async fn handle_select<S: MailStore>(
     }
 }
 
-fn handle_search(tag: &str, args: &str, by_uid: bool, session: &mut Session, out: &mut String) {
+fn handle_search(tag: &str, args: &str, by_uid: bool, session: &mut Session, out: &mut Vec<u8>) {
     let Some((_, mailbox)) = &session.selected else {
         out.push_str(&format!("{tag} NO no mailbox selected\r\n"));
         return;
@@ -344,7 +366,7 @@ async fn handle_fetch<S: MailStore>(
     by_uid: bool,
     store: &S,
     session: &mut Session,
-    out: &mut String,
+    out: &mut Vec<u8>,
 ) {
     let Some((folder, mailbox)) = session.selected.clone() else {
         out.push_str(&format!("{tag} NO no mailbox selected\r\n"));
@@ -357,6 +379,13 @@ async fn handle_fetch<S: MailStore>(
     };
     let items = FetchItems::parse(items_str, by_uid);
 
+    // The highest key in use, so a `*` bound resolves to the last message/UID.
+    let max_key = if by_uid {
+        mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0)
+    } else {
+        mailbox.messages.len() as u32
+    };
+
     // Resolve the set to (sequence number, message) pairs.
     let selected: Vec<(usize, &Message)> = mailbox
         .messages
@@ -368,7 +397,7 @@ async fn handle_fetch<S: MailStore>(
             } else {
                 (index + 1) as u32
             };
-            set.contains(key)
+            set.contains(key, max_key)
         })
         .map(|(index, message)| (index + 1, message))
         .collect();
@@ -385,10 +414,12 @@ async fn handle_fetch<S: MailStore>(
             ));
         }
         if items.internaldate {
-            parts.push(format!(
-                "INTERNALDATE {}",
-                quoted(message.internal_date.as_deref().unwrap_or(""))
-            ));
+            // A valid date-time is required; fall back when the store has none.
+            let date = message
+                .internal_date
+                .clone()
+                .unwrap_or_else(|| "01-Jan-1970 00:00:00 +0000".to_owned());
+            parts.push(format!("INTERNALDATE {}", quoted(&date)));
         }
         if items.size {
             parts.push(format!("RFC822.SIZE {}", message.size));
@@ -413,10 +444,13 @@ async fn handle_fetch<S: MailStore>(
         out.push_str(&parts.join(" "));
         if let Some(bytes) = body {
             if !parts.is_empty() {
-                out.push(' ');
+                out.push(b' ');
             }
+            // The literal length is the exact octet count, and the bytes are
+            // written verbatim (never through a String), so non-UTF-8 MIME stays
+            // byte-identical and the stream frames correctly.
             out.push_str(&format!("{} {{{}}}\r\n", items.body_name, bytes.len()));
-            out.push_str(&String::from_utf8_lossy(&bytes));
+            out.extend_from_slice(&bytes);
         }
         out.push_str(")\r\n");
     }
@@ -449,9 +483,8 @@ impl FetchItems {
         if upper.contains("ALL") || upper.contains("FULL") {
             envelope = true;
         }
-        if upper.contains("FULL") {
-            body = true;
-        }
+        // FULL's body item is BODYSTRUCTURE, which we do not produce, so it is
+        // not treated as a body fetch here.
         if upper.contains("FLAGS") {
             flags = true;
         }
@@ -465,18 +498,14 @@ impl FetchItems {
             envelope = true;
         }
         // Body: whole message only (no partial sections) for the read path.
+        // RFC822.SIZE and RFC822.HEADER are NOT whole-body fetches and must not
+        // trigger a body download (that was a bug: a metadata sync pulling every
+        // message). Only `BODY[]`, `BODY.PEEK[]` and a bare `RFC822` do.
         let mut body_name = String::new();
-        if upper.contains("BODY.PEEK[]") {
+        if upper.contains("BODY.PEEK[]") || upper.contains("BODY[]") {
             body = true;
             body_name = "BODY[]".to_owned();
-        } else if upper.contains("BODY[]") {
-            body = true;
-            body_name = "BODY[]".to_owned();
-        } else if upper.contains("RFC822.HEADER") {
-            // Not a whole-message fetch; treat conservatively as the full body.
-            body = true;
-            body_name = "RFC822".to_owned();
-        } else if upper.contains("RFC822") {
+        } else if whole_rfc822(&upper) {
             body = true;
             body_name = "RFC822".to_owned();
         }
@@ -493,8 +522,24 @@ impl FetchItems {
     }
 }
 
-/// An IMAP sequence set (`1`, `1:5`, `1,3:*`, `*`). `*` means the last message;
-/// we treat it as "everything from the low bound onward" by using u32::MAX.
+/// True when the FETCH items contain a bare `RFC822` whole-body request, as
+/// opposed to `RFC822.SIZE` / `RFC822.HEADER` / `RFC822.TEXT` (an `RFC822` not
+/// immediately followed by `.`).
+fn whole_rfc822(upper: &str) -> bool {
+    let bytes = upper.as_bytes();
+    let mut from = 0;
+    while let Some(pos) = upper[from..].find("RFC822") {
+        let end = from + pos + "RFC822".len();
+        if bytes.get(end) != Some(&b'.') {
+            return true;
+        }
+        from = end;
+    }
+    false
+}
+
+/// An IMAP sequence set (`1`, `1:5`, `1,3:*`, `*`). A `*` bound is stored as
+/// u32::MAX and resolved to the mailbox's highest key by [`SequenceSet::contains`].
 struct SequenceSet {
     ranges: Vec<(u32, u32)>,
 }
@@ -522,10 +567,14 @@ impl SequenceSet {
         Some(SequenceSet { ranges })
     }
 
-    fn contains(&self, value: u32) -> bool {
-        self.ranges
-            .iter()
-            .any(|(low, high)| value >= *low && value <= *high)
+    /// `max` is the mailbox's highest key, substituted for any `*` bound so a
+    /// bare `*` means the last message (not u32::MAX, which matches nothing).
+    fn contains(&self, value: u32, max: u32) -> bool {
+        self.ranges.iter().any(|(low, high)| {
+            let low = if *low == u32::MAX { max } else { *low };
+            let high = if *high == u32::MAX { max } else { *high };
+            value >= low && value <= high
+        })
     }
 }
 
@@ -733,7 +782,12 @@ mod tests {
         }
 
         async fn body(&self, _folder: String, uid: u32) -> Result<Vec<u8>, StoreError> {
-            Ok(format!("Subject: msg {uid}\r\n\r\nBody of {uid}\r\n").into_bytes())
+            // Include a non-UTF-8 byte (0xE9, Latin-1 'é') to prove the body is
+            // delivered verbatim, not funneled through a String.
+            let mut bytes = format!("Subject: msg {uid}\r\n\r\nBody of {uid} ").into_bytes();
+            bytes.push(0xE9);
+            bytes.extend_from_slice(b"\r\n");
+            Ok(bytes)
         }
     }
 
@@ -894,7 +948,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_fetch_carries_the_raw_message() {
+    async fn body_fetch_is_byte_identical_including_non_utf8() {
         let addr = start().await;
         let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
         let mut reader = BufReader::new(read_half);
@@ -905,13 +959,70 @@ mod tests {
             .write_all(b"a2 UID FETCH 101 BODY.PEEK[]\r\n")
             .await
             .unwrap();
-        // The body carries a literal, so read everything to EOF after logout.
+        // The body carries a raw literal, so read raw bytes to EOF after logout.
         write.write_all(b"a3 LOGOUT\r\n").await.unwrap();
-        let mut rest = String::new();
-        reader.read_to_string(&mut rest).await.unwrap();
-        assert!(rest.contains("BODY[] {"), "{rest}");
-        assert!(rest.contains("Body of 101"), "{rest}");
-        assert!(rest.contains("a2 OK"), "{rest}");
+        let mut raw = Vec::new();
+        reader.read_to_end(&mut raw).await.unwrap();
+
+        // Find `BODY[] {N}\r\n` and check the N following octets are the exact body.
+        let marker = b"BODY[] {";
+        let start = raw
+            .windows(marker.len())
+            .position(|w| w == marker)
+            .expect("BODY[] literal");
+        let num_start = start + marker.len();
+        let num_end = num_start + raw[num_start..].iter().position(|&b| b == b'}').unwrap();
+        let declared: usize = std::str::from_utf8(&raw[num_start..num_end])
+            .unwrap()
+            .parse()
+            .unwrap();
+        let body_start = num_end + 3; // "}\r\n"
+        let expected = FakeStore.body(String::new(), 101).await.unwrap();
+        assert_eq!(
+            declared,
+            expected.len(),
+            "literal count must be exact octets"
+        );
+        assert_eq!(&raw[body_start..body_start + declared], &expected[..]);
+        assert!(
+            expected.contains(&0xE9),
+            "fixture should carry a non-UTF-8 byte"
+        );
+    }
+
+    #[tokio::test]
+    async fn rfc822_size_does_not_download_the_body() {
+        let addr = start().await;
+        let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(read_half);
+        login(&mut reader, &mut write).await;
+        write.write_all(b"a1 SELECT INBOX\r\n").await.unwrap();
+        let _ = until_tag(&mut reader, "a1").await;
+        write
+            .write_all(b"a2 UID FETCH 1:* (FLAGS RFC822.SIZE)\r\n")
+            .await
+            .unwrap();
+        let resp = until_tag(&mut reader, "a2").await;
+        assert!(resp.iter().any(|l| l.contains("RFC822.SIZE")), "{resp:?}");
+        assert!(
+            !resp.iter().any(|l| l.contains("BODY[")),
+            "a metadata sync must not pull the body: {resp:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn star_resolves_to_the_last_message() {
+        let addr = start().await;
+        let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(read_half);
+        login(&mut reader, &mut write).await;
+        write.write_all(b"a1 SELECT INBOX\r\n").await.unwrap();
+        let _ = until_tag(&mut reader, "a1").await;
+        write.write_all(b"a2 UID FETCH * (UID)\r\n").await.unwrap();
+        let resp = until_tag(&mut reader, "a2").await;
+        // The last message has UID 102; a bare `*` must select it (not nothing).
+        assert!(resp.iter().any(|l| l.contains("UID 102")), "{resp:?}");
+        assert!(resp.last().unwrap().starts_with("a2 OK"));
     }
 
     #[tokio::test]

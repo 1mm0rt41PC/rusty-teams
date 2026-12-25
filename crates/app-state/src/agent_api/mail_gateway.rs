@@ -117,7 +117,6 @@ impl mailgw::MailSender for GatewaySender {
 /// A read-only view of the mailbox for the IMAP side. Phase 2 exposes INBOX; it
 /// remembers the UID→message-id map from the last `open` so `body` can fetch the
 /// raw MIME.
-#[derive(Clone)]
 pub struct GatewayStore {
     source: Arc<AppSource>,
     index: Arc<Mutex<HashMap<u32, String>>>,
@@ -127,6 +126,18 @@ impl GatewayStore {
     pub fn new(source: Arc<AppSource>) -> Self {
         GatewayStore {
             source,
+            index: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl Clone for GatewayStore {
+    fn clone(&self) -> Self {
+        // The gateway clones the store once per connection. Each clone gets its
+        // own UID->id index so concurrent clients (mail apps open several IMAP
+        // connections) never resolve a body against another connection's snapshot.
+        GatewayStore {
+            source: self.source.clone(),
             index: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -178,8 +189,7 @@ impl mailgw::MailStore for GatewayStore {
                     .get("received")
                     .and_then(|value| value.as_str())
                     .and_then(imap_date),
-                // The MIME size is only known once the body is fetched.
-                size: 0,
+                size: estimate_size(row),
                 envelope: envelope_from_row(row),
             });
         }
@@ -227,6 +237,26 @@ fn imap_date(received: &str) -> Option<String> {
         .map(|date| date.format("%d-%b-%Y %H:%M:%S %z").to_string())
 }
 
+/// Reformat an RFC3339 timestamp to the RFC 2822 form an IMAP ENVELOPE date uses.
+fn rfc2822_date(received: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(received)
+        .ok()
+        .map(|date| date.format("%a, %d %b %Y %H:%M:%S %z").to_string())
+}
+
+/// A nonzero RFC822.SIZE estimate. The real MIME size is unknown until the body
+/// is fetched, and some clients treat a 0 size as an empty message and skip the
+/// body download, so estimate from the summary fields rather than report 0.
+fn estimate_size(row: &serde_json::Value) -> u32 {
+    let field = |key| {
+        row.get(key)
+            .and_then(|value| value.as_str())
+            .map(str::len)
+            .unwrap_or(0)
+    };
+    (field("preview") + field("subject") + field("from") + 2048) as u32
+}
+
 fn envelope_from_row(row: &serde_json::Value) -> mailgw::Envelope {
     let from = row
         .get("from")
@@ -248,7 +278,7 @@ fn envelope_from_row(row: &serde_json::Value) -> mailgw::Envelope {
         date: row
             .get("received")
             .and_then(|value| value.as_str())
-            .map(str::to_owned),
+            .and_then(rfc2822_date),
         subject: row
             .get("subject")
             .and_then(|value| value.as_str())

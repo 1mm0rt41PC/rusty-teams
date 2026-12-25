@@ -35,23 +35,33 @@ const MAX_DATA_LINE: usize = 1024 * 1024;
 /// accepting new connections; in-flight ones finish on their own.
 pub struct GatewayHandle {
     shutdown: Option<oneshot::Sender<()>>,
+    task: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl GatewayHandle {
-    pub fn shutdown(mut self) {
-        self.signal();
-    }
-
-    fn signal(&mut self) {
+    /// Stop the server and wait for its accept loop to end, which drops the
+    /// listener and releases the port. Await this before rebinding the same port
+    /// (e.g. on a config change) to avoid a spurious "address in use".
+    pub async fn shutdown(mut self) {
         if let Some(sender) = self.shutdown.take() {
             let _ = sender.send(());
+        }
+        if let Some(task) = self.task.take() {
+            let _ = task.await;
         }
     }
 }
 
 impl Drop for GatewayHandle {
     fn drop(&mut self) {
-        self.signal();
+        // Dropped without an awaited shutdown: signal, then abort so the listener
+        // is released promptly.
+        if let Some(sender) = self.shutdown.take() {
+            let _ = sender.send(());
+        }
+        if let Some(task) = self.task.take() {
+            task.abort();
+        }
     }
 }
 
@@ -66,9 +76,10 @@ pub async fn start<S: MailSender>(
 ) -> std::io::Result<GatewayHandle> {
     let listener = TcpListener::bind(addr).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    tokio::spawn(accept_loop(listener, credentials, sender, shutdown_rx));
+    let task = tokio::spawn(accept_loop(listener, credentials, sender, shutdown_rx));
     Ok(GatewayHandle {
         shutdown: Some(shutdown_tx),
+        task: Some(task),
     })
 }
 
@@ -110,9 +121,10 @@ pub async fn start_imap<S: crate::imap::MailStore>(
 ) -> std::io::Result<GatewayHandle> {
     let listener = TcpListener::bind(addr).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    tokio::spawn(imap_accept_loop(listener, credentials, store, shutdown_rx));
+    let task = tokio::spawn(imap_accept_loop(listener, credentials, store, shutdown_rx));
     Ok(GatewayHandle {
         shutdown: Some(shutdown_tx),
+        task: Some(task),
     })
 }
 

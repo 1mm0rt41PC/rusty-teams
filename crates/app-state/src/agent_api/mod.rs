@@ -932,8 +932,10 @@ impl AgentApi {
     fn sync_gateway(&mut self, cx: &mut Context<Self>) {
         self.gateway_generation += 1;
         let generation = self.gateway_generation;
-        self.gateway = None;
-        self.imap = None;
+        // Take the old handles; await each one's teardown before rebinding its
+        // port, so a restart does not race the previous listener (AddrInUse).
+        let previous_smtp = self.gateway.take();
+        let previous_imap = self.imap.take();
         if self.demo || !self.gateway_config.enabled {
             self.gateway_status = ServerStatus::Off;
             self.imap_status = ServerStatus::Off;
@@ -948,8 +950,12 @@ impl AgentApi {
         let smtp_addr = std::net::SocketAddr::from(([127, 0, 0, 1], smtp_port));
         self.gateway_status = ServerStatus::Starting;
         let smtp_creds = credentials.clone();
-        let receiver =
-            runtime::spawn(async move { mailgw::start(smtp_addr, smtp_creds, sender).await });
+        let receiver = runtime::spawn(async move {
+            if let Some(previous) = previous_smtp {
+                previous.shutdown().await;
+            }
+            mailgw::start(smtp_addr, smtp_creds, sender).await
+        });
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
                 return;
@@ -966,8 +972,12 @@ impl AgentApi {
         let store = mail_gateway::GatewayStore::new(self.source.clone());
         let imap_addr = std::net::SocketAddr::from(([127, 0, 0, 1], imap_port));
         self.imap_status = ServerStatus::Starting;
-        let receiver =
-            runtime::spawn(async move { mailgw::start_imap(imap_addr, credentials, store).await });
+        let receiver = runtime::spawn(async move {
+            if let Some(previous) = previous_imap {
+                previous.shutdown().await;
+            }
+            mailgw::start_imap(imap_addr, credentials, store).await
+        });
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
                 return;
