@@ -18,6 +18,19 @@
 
 </div>
 
+> [!IMPORTANT]
+> ## 🔱 Fork: `1mm0rt41PC/rusty-teams`
+>
+> This is a fork of [`danieldaeschle/rusty-teams`](https://github.com/danieldaeschle/rusty-teams) with a **local mail bridge and mail tooling for agents** added on top. What this fork adds over upstream:
+>
+> - **Local SMTP/IMAP mail gateway** — a loopback-only SMTP (send) and read-only IMAP server so any mail client on your machine can use your Teams/Outlook mailbox through the app. Your mailbox token never leaves the app. Configure it in **Settings → MCP → Local mail gateway**.
+> - **MCP mail tools** for agents — `list_mail`, `search_mail`, `get_mail`, folders, `move_mail`, `send_mail`, `create_draft`, `create_mail_folder`, gated by a **Mail** permission (off by default).
+> - **Configurable send validation** — mailbox writes (send, draft, move) can require your approval before they happen (*Review mail writes*, on by default).
+> - **Configurable read confirmation** — reading mail can require your go-ahead, then stays allowed for **10 minutes** (*Confirm mail reads*, on by default).
+> - **Configurable CORS** for the MCP server — an **Allowed browser origins** list (loopback only by default) for browser-based MCP clients.
+>
+> **Auto-update and release downloads point to this fork** (`1mm0rt41PC/rusty-teams`), not upstream. Everything below is the upstream documentation.
+
 > [!NOTE]
 > Unofficial, not affiliated with Microsoft. It uses the same web APIs as the Teams web app, which can change at any time.
 
