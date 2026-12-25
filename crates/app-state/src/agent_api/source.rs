@@ -57,6 +57,15 @@ impl AppSource {
         }
         Ok(graph::Graph::new(session.clone()))
     }
+
+    /// Send a message assembled by the local mail gateway (Cc/Bcc, an HTML body
+    /// and attachments), through the signed-in mailbox.
+    pub async fn send_outgoing(&self, message: &graph::OutgoingMessage) -> Result<(), SourceError> {
+        self.mail_graph()?
+            .send_message(message)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
 }
 
 impl TeamsSource for AppSource {

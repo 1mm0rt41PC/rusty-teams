@@ -1,6 +1,7 @@
 pub mod body;
 pub mod bridge;
 pub mod mail_actions;
+pub mod mail_gateway;
 pub mod meetings;
 pub mod pending;
 pub mod source;

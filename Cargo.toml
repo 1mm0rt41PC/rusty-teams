@@ -37,6 +37,7 @@ session = { path = "crates/session" }
 graph = { path = "crates/graph" }
 store = { path = "crates/store" }
 mcp = { path = "crates/mcp" }
+mailgw = { path = "crates/mailgw" }
 teams-core = { path = "crates/core" }
 gpui-kit = "=0.7.1"
 reqwest_client = { package = "gpui-pre-reqwest-client", version = "=0.3.8" }
