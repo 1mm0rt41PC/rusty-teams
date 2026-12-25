@@ -43,6 +43,7 @@ const ALLOWED_PATHS: &[(&str, &str)] = &[
     ("ui/demo/src/demo_", "demo data"),
     ("app/src/layout_guard.rs", "layout test fixture"),
     ("graph/src/tabs.rs", "channel tab web links"),
+    ("graph/src/mail.rs", "Outlook REST mail client"),
     (
         "ui/conversation/src/inline_video.rs",
         "SharePoint video player link",
