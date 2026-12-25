@@ -115,7 +115,7 @@ jobs:
       cancel-in-progress: false
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.code != 'false' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     # webrtc-sys compiles its C++ against the hermetic libc++ inside the libwebrtc
     # artifact, which needs a clang as new as that libc++ (clang 21 today, see
     # check_clang_version in vendor/webrtc-sys/build.rs). The distro clang is older
@@ -156,7 +156,7 @@ jobs:
       cancel-in-progress: false
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.code != 'false' }}
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     defaults:
       run:
         shell: bash
@@ -187,7 +187,7 @@ jobs:
       cancel-in-progress: false
     if: ${{ !cancelled() && !github.event.pull_request.draft && needs.changes.outputs.macos != 'false' }}
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
