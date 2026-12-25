@@ -57,6 +57,7 @@ settings:
     devices: Devices
     agents: Agents
     mcp: MCP
+    mail_gateway: "Mail gateway"
     help: Help
     about: About
     agent_runs: "Agent runs"

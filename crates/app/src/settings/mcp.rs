@@ -82,8 +82,6 @@ impl Scope {
 enum Copied {
     Url,
     Token,
-    GatewayUser,
-    GatewayPassword,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -202,10 +200,6 @@ pub struct McpView {
     picker: Option<Scope>,
     port_input: Entity<InputState>,
     port_invalid: bool,
-    gw_port_input: Entity<InputState>,
-    gw_port_invalid: bool,
-    gw_imap_port_input: Entity<InputState>,
-    gw_imap_port_invalid: bool,
     origins_input: Entity<InputState>,
     origins_invalid: bool,
     search_input: Entity<InputState>,
@@ -225,18 +219,6 @@ impl McpView {
         port_input.update(cx, |input, cx| {
             input.set_value(port.to_string(), window, cx)
         });
-        let gw_port_input = cx.new(|cx| InputState::new(window, cx));
-        gw_port_input.update(cx, |input, cx| {
-            input.set_value(agent_api::gateway_config(cx).port.to_string(), window, cx)
-        });
-        let gw_imap_port_input = cx.new(|cx| InputState::new(window, cx));
-        gw_imap_port_input.update(cx, |input, cx| {
-            input.set_value(
-                agent_api::gateway_config(cx).imap_port.to_string(),
-                window,
-                cx,
-            )
-        });
         let origins_value = policy
             .extra_origins
             .iter()
@@ -250,8 +232,6 @@ impl McpView {
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("common.search")));
         let mut subscriptions = vec![
             cx.subscribe_in(&port_input, window, Self::on_port_event),
-            cx.subscribe_in(&gw_port_input, window, Self::on_gw_port_event),
-            cx.subscribe_in(&gw_imap_port_input, window, Self::on_gw_imap_port_event),
             cx.subscribe_in(&origins_input, window, Self::on_origins_event),
             cx.subscribe_in(&search_input, window, |_, _, event, _, cx| {
                 if matches!(event, InputEvent::Change) {
@@ -267,10 +247,6 @@ impl McpView {
             picker: None,
             port_input,
             port_invalid: false,
-            gw_port_input,
-            gw_port_invalid: false,
-            gw_imap_port_input,
-            gw_imap_port_invalid: false,
             origins_input,
             origins_invalid: false,
             search_input,
@@ -312,60 +288,6 @@ impl McpView {
             self.refresh_installs(cx);
         }
         self.refresh_wsl(cx);
-        cx.notify();
-    }
-
-    fn on_gw_port_event(
-        &mut self,
-        input: &Entity<InputState>,
-        event: &InputEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-            return;
-        }
-        let current = agent_api::gateway_config(cx).port;
-        let typed = input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0);
-        self.gw_port_invalid = typed.is_none();
-        if let Some(port) = typed
-            && port != current
-        {
-            agent_api::update_gateway_config(cx, |config| config.port = port);
-        }
-        cx.notify();
-    }
-
-    fn on_gw_imap_port_event(
-        &mut self,
-        input: &Entity<InputState>,
-        event: &InputEvent,
-        _window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !matches!(event, InputEvent::Blur | InputEvent::PressEnter { .. }) {
-            return;
-        }
-        let current = agent_api::gateway_config(cx).imap_port;
-        let typed = input
-            .read(cx)
-            .value()
-            .trim()
-            .parse::<u16>()
-            .ok()
-            .filter(|port| *port != 0);
-        self.gw_imap_port_invalid = typed.is_none();
-        if let Some(port) = typed
-            && port != current
-        {
-            agent_api::update_gateway_config(cx, |config| config.imap_port = port);
-        }
         cx.notify();
     }
 
@@ -546,21 +468,6 @@ fn note_box(content: impl IntoElement, margin_top: f32) -> Div {
         .text_size(px(12.))
         .text_color(theme::text_muted())
         .child(content)
-}
-
-/// A warning line for a gateway server that failed to start, labelled by protocol.
-fn gateway_warning(label: &str, status: &ServerStatus) -> Option<String> {
-    match status {
-        ServerStatus::PortInUse(port) => Some(format!(
-            "{label}: {}",
-            tr_with(
-                "settings.mail_gateway.port_in_use",
-                &[("port", &port.to_string())]
-            )
-        )),
-        ServerStatus::Failed(reason) => Some(format!("{label}: {reason}")),
-        _ => None,
-    }
 }
 
 fn masked_token(token: &str) -> String {
@@ -771,125 +678,6 @@ impl McpView {
                         .child("Use http(s)://127.0.0.1:PORT or localhost:PORT. Nothing was saved."),
                 )
             })
-            .child(self.gateway_section(cx))
-    }
-
-    fn gateway_section(&self, cx: &mut Context<Self>) -> Div {
-        let config = agent_api::gateway_config(cx);
-        let smtp_status = agent_api::gateway_status(cx);
-        let imap_status = agent_api::gateway_imap_status(cx);
-        let enabled = config.enabled;
-        let failed = |status: &ServerStatus| {
-            matches!(status, ServerStatus::PortInUse(_) | ServerStatus::Failed(_))
-        };
-        let any_failed = failed(&smtp_status) || failed(&imap_status);
-        let (detail, detail_color) = match (enabled, any_failed) {
-            (false, _) => (tr("settings.mail_gateway.off"), theme::text_muted()),
-            (true, true) => (
-                tr("settings.mail_gateway.could_not_start"),
-                theme::red_soft(),
-            ),
-            (true, false) => (tr("settings.mail_gateway.running"), theme::text_muted()),
-        };
-        let warning =
-            gateway_warning("SMTP", &smtp_status).or_else(|| gateway_warning("IMAP", &imap_status));
-        let username = config.username.clone();
-        let password = config.password.clone();
-        let regenerate = small_button(
-            "mail-gw-password-new",
-            tr("settings.mail_gateway.new_password"),
-        )
-        .on_click(cx.listener(|_, _, _, cx| {
-            agent_api::regenerate_gateway_password(cx);
-        }))
-        .into_any_element();
-        v_flex()
-            .w_full()
-            .child(caption(tr("settings.mail_gateway.title")))
-            .child(
-                toggle_row(
-                    "mail-gw-enabled",
-                    tr("settings.mail_gateway.enable"),
-                    detail,
-                    detail_color,
-                    enabled,
-                )
-                .on_click(cx.listener(move |_, _, _, cx| {
-                    agent_api::update_gateway_config(cx, |config| config.enabled = !enabled)
-                })),
-            )
-            .children(warning.map(|text| {
-                note_box(
-                    h_flex()
-                        .gap(px(8.))
-                        .items_start()
-                        .child(
-                            div()
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(theme::red_soft())
-                                .child("!"),
-                        )
-                        .child(div().flex_1().child(text)),
-                    4.,
-                )
-            }))
-            .child(control_row(
-                tr("settings.mail_gateway.port"),
-                tr("settings.mail_gateway.port_detail"),
-                div()
-                    .w(px(PORT_WIDTH))
-                    .flex_none()
-                    .child(Input::new(&self.gw_port_input)),
-            ))
-            .when(self.gw_port_invalid, |tab| {
-                tab.child(
-                    div()
-                        .px(px(ROW_INSET))
-                        .pb(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme::red_soft())
-                        .child(tr("settings.mcp.port_invalid")),
-                )
-            })
-            .child(control_row(
-                tr("settings.mail_gateway.imap_port"),
-                tr("settings.mail_gateway.port_detail"),
-                div()
-                    .w(px(PORT_WIDTH))
-                    .flex_none()
-                    .child(Input::new(&self.gw_imap_port_input)),
-            ))
-            .when(self.gw_imap_port_invalid, |tab| {
-                tab.child(
-                    div()
-                        .px(px(ROW_INSET))
-                        .pb(px(4.))
-                        .text_size(px(12.))
-                        .text_color(theme::red_soft())
-                        .child(tr("settings.mcp.port_invalid")),
-                )
-            })
-            .child(self.field_row(
-                tr("settings.mail_gateway.username"),
-                username.clone(),
-                vec![self.copy_button("mail-gw-user-copy", Copied::GatewayUser, username, cx)],
-                cx,
-            ))
-            .child(self.field_row(
-                tr("settings.mail_gateway.password"),
-                masked_token(&password),
-                vec![
-                    self.copy_button(
-                        "mail-gw-password-copy",
-                        Copied::GatewayPassword,
-                        password,
-                        cx,
-                    ),
-                    regenerate,
-                ],
-                cx,
-            ))
-            .child(caption(tr("settings.mail_gateway.hint")))
     }
 
     fn segmented(&self, scope: Scope, access: &Access, cx: &mut Context<Self>) -> Div {

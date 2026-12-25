@@ -57,6 +57,7 @@ settings:
     devices: Geräte
     agents: Agents
     mcp: MCP
+    mail_gateway: "Mail-Gateway"
     help: Hilfe
     about: Info
     agent_runs: "Agent-Ausführungen"

@@ -57,6 +57,7 @@ settings:
     devices: Appareils
     agents: Agents
     mcp: MCP
+    mail_gateway: "Passerelle mail"
     help: Aide
     about: À propos
     agent_runs: "Exécutions des agents"

@@ -10,6 +10,7 @@ use super::caldav_form::{CalDavForm, IcsForm};
 use super::devices::DevicesView;
 use super::google_client_form::GoogleClientForm;
 use super::help::HelpView;
+use super::mail_gateway::MailGatewayView;
 use super::mcp::McpView;
 use super::nav::{NavLayout, NavSearch, first_match, label, matches, render_nav};
 use super::rows::ROW_INSET;
@@ -70,6 +71,7 @@ pub struct SettingsDialog {
     devices: Option<Entity<DevicesView>>,
     help: Option<Entity<HelpView>>,
     mcp: Option<Entity<McpView>>,
+    mail_gateway: Option<Entity<MailGatewayView>>,
     agents: Option<Entity<AgentsSettings>>,
     google_client: Option<Entity<GoogleClientForm>>,
     caldav: Option<Entity<CalDavForm>>,
@@ -114,6 +116,7 @@ impl SettingsDialog {
             devices: None,
             help: None,
             mcp: None,
+            mail_gateway: None,
             agents: None,
             google_client: None,
             caldav: None,
@@ -157,6 +160,10 @@ impl SettingsDialog {
         if section == SettingsSection::Mcp && self.mcp.is_none() {
             let app = self.app.clone();
             self.mcp = Some(cx.new(|cx| McpView::new(app, window, cx)));
+        }
+        if section == SettingsSection::MailGateway && self.mail_gateway.is_none() {
+            let app = self.app.clone();
+            self.mail_gateway = Some(cx.new(|cx| MailGatewayView::new(app, window, cx)));
         }
         if section == SettingsSection::Agents && self.agents.is_none() {
             self.agents = crate::agents::runs_handle(cx)
@@ -246,6 +253,10 @@ impl SettingsDialog {
                 .map_or_else(|| div().into_any_element(), |view| view.into_any_element()),
             SettingsSection::Mcp => self
                 .mcp
+                .clone()
+                .map_or_else(|| div().into_any_element(), |view| view.into_any_element()),
+            SettingsSection::MailGateway => self
+                .mail_gateway
                 .clone()
                 .map_or_else(|| div().into_any_element(), |view| view.into_any_element()),
             SettingsSection::Help => self
