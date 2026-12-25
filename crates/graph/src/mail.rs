@@ -20,7 +20,7 @@
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use session::{Method, Scope};
+use session::{Method, Request, Scope};
 
 use crate::client::Graph;
 use crate::error::{Error, Result};
@@ -97,6 +97,25 @@ impl Graph {
         let url = urls::mail_message_body(id);
         let body = self.get(&url, &Scope::graph(MAIL_SCOPE)).await?;
         parse_mail_message(&body).ok_or_else(|| unexpected_shape(&url))
+    }
+
+    /// The raw RFC822/MIME bytes of a message, for the local IMAP gateway's
+    /// `BODY[]` fetch. Rides the Graph read path (`Mail.ReadWrite`), like
+    /// [`Graph::mail_message`]; `$value` returns the message as MIME.
+    pub async fn mail_mime(&self, id: &str) -> Result<Vec<u8>> {
+        let url = format!("{}/$value", urls::mail_message(id));
+        let response = self
+            .session()
+            .send(Request::binary_get(url.clone()), &Scope::graph(MAIL_SCOPE))
+            .await?;
+        let encoded = response
+            .body
+            .get("base64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| unexpected_shape(&url))?;
+        BASE64_STANDARD
+            .decode(encoded)
+            .map_err(|_| unexpected_shape(&url))
     }
 
     /// Reading the body through Graph does not mark it read, unlike opening it in Outlook.

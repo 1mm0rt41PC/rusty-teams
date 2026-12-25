@@ -1,8 +1,10 @@
-//! Wires the local SMTP gateway ([`mailgw`]) to the signed-in mailbox: the
-//! gateway parses a submitted message, and this sender sends it through the
-//! app's Outlook token (via [`AppSource`]), so the token never leaves the app.
+//! Wires the local mail gateway ([`mailgw`]) to the signed-in mailbox: the SMTP
+//! side sends through the app's Outlook token (via [`AppSource`]), and the IMAP
+//! side reads the mailbox through it, so the token never leaves the app.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use store::Store;
@@ -10,19 +12,28 @@ use store::Store;
 use super::source::AppSource;
 
 const CONFIG_KEY: &str = "mail_gateway";
-/// A non-privileged default that does not clash with a real SMTP server.
+/// Non-privileged defaults that do not clash with real mail servers.
 const DEFAULT_PORT: u16 = 1025;
+const DEFAULT_IMAP_PORT: u16 = 1143;
 const DEFAULT_USERNAME: &str = "rustyteams";
 
-/// Settings for the local SMTP gateway, persisted in the store (like the MCP
+/// Settings for the local mail gateway, persisted in the store (like the MCP
 /// token). The password is a local secret for the mail client, not the account
 /// password or the Outlook token.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MailGatewayConfig {
     pub enabled: bool,
+    /// SMTP submission port.
     pub port: u16,
+    /// IMAP port. `serde(default)` keeps configs saved before IMAP loadable.
+    #[serde(default = "default_imap_port")]
+    pub imap_port: u16,
     pub username: String,
     pub password: String,
+}
+
+fn default_imap_port() -> u16 {
+    DEFAULT_IMAP_PORT
 }
 
 impl Default for MailGatewayConfig {
@@ -30,6 +41,7 @@ impl Default for MailGatewayConfig {
         MailGatewayConfig {
             enabled: false,
             port: DEFAULT_PORT,
+            imap_port: DEFAULT_IMAP_PORT,
             username: DEFAULT_USERNAME.to_owned(),
             password: generate_password(),
         }
@@ -99,5 +111,170 @@ impl mailgw::MailSender for GatewaySender {
             .send_outgoing(&message)
             .await
             .map_err(|error| mailgw::SendError::new(error.to_string()))
+    }
+}
+
+/// A read-only view of the mailbox for the IMAP side. Phase 2 exposes INBOX; it
+/// remembers the UID→message-id map from the last `open` so `body` can fetch the
+/// raw MIME.
+#[derive(Clone)]
+pub struct GatewayStore {
+    source: Arc<AppSource>,
+    index: Arc<Mutex<HashMap<u32, String>>>,
+}
+
+impl GatewayStore {
+    pub fn new(source: Arc<AppSource>) -> Self {
+        GatewayStore {
+            source,
+            index: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+}
+
+impl mailgw::MailStore for GatewayStore {
+    async fn folders(&self) -> Result<Vec<mailgw::Folder>, mailgw::StoreError> {
+        Ok(vec![mailgw::Folder {
+            name: "INBOX".to_owned(),
+        }])
+    }
+
+    async fn open(&self, folder: String) -> Result<mailgw::Mailbox, mailgw::StoreError> {
+        if !folder.eq_ignore_ascii_case("INBOX") {
+            return Ok(mailgw::Mailbox {
+                uid_validity: 1,
+                messages: Vec::new(),
+            });
+        }
+        let listing = self
+            .source
+            .list_inbox()
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))?;
+        let rows = listing
+            .get("messages")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        // list_mail returns newest first; reverse for ascending UIDs.
+        let mut ids: Vec<String> = Vec::new();
+        let mut messages: Vec<mailgw::Message> = Vec::new();
+        for (position, row) in rows.iter().rev().enumerate() {
+            let uid = (position + 1) as u32;
+            let id = row
+                .get("id")
+                .and_then(|value| value.as_str())
+                .unwrap_or_default()
+                .to_owned();
+            ids.push(id);
+            messages.push(mailgw::Message {
+                uid,
+                seen: row
+                    .get("is_read")
+                    .and_then(|value| value.as_bool())
+                    .unwrap_or(false),
+                internal_date: row
+                    .get("received")
+                    .and_then(|value| value.as_str())
+                    .and_then(imap_date),
+                // The MIME size is only known once the body is fetched.
+                size: 0,
+                envelope: envelope_from_row(row),
+            });
+        }
+        let uid_validity = validity_hash(&ids);
+        {
+            let mut index = self.index.lock().unwrap();
+            index.clear();
+            for (message, id) in messages.iter().zip(ids.into_iter()) {
+                index.insert(message.uid, id);
+            }
+        }
+        Ok(mailgw::Mailbox {
+            uid_validity,
+            messages,
+        })
+    }
+
+    async fn body(&self, _folder: String, uid: u32) -> Result<Vec<u8>, mailgw::StoreError> {
+        let id = {
+            let index = self.index.lock().unwrap();
+            index.get(&uid).cloned()
+        };
+        let Some(id) = id else {
+            return Err(mailgw::StoreError::new("unknown message"));
+        };
+        self.source
+            .mail_mime(&id)
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))
+    }
+}
+
+/// A stable-while-unchanged UIDVALIDITY: any change to the ordered id list
+/// changes it, so a client discards stale UIDs and re-syncs. Never zero.
+fn validity_hash(ids: &[String]) -> u32 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    ids.hash(&mut hasher);
+    (hasher.finish() as u32) | 1
+}
+
+/// Reformat an RFC3339 timestamp to IMAP INTERNALDATE (`25-Dec-2026 10:00:00 +0000`).
+fn imap_date(received: &str) -> Option<String> {
+    chrono::DateTime::parse_from_rfc3339(received)
+        .ok()
+        .map(|date| date.format("%d-%b-%Y %H:%M:%S %z").to_string())
+}
+
+fn envelope_from_row(row: &serde_json::Value) -> mailgw::Envelope {
+    let from = row
+        .get("from")
+        .and_then(|value| value.as_str())
+        .map(parse_address)
+        .into_iter()
+        .collect();
+    let to = row
+        .get("to")
+        .and_then(|value| value.as_array())
+        .map(|list| {
+            list.iter()
+                .filter_map(|value| value.as_str())
+                .map(parse_address)
+                .collect()
+        })
+        .unwrap_or_default();
+    mailgw::Envelope {
+        date: row
+            .get("received")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        subject: row
+            .get("subject")
+            .and_then(|value| value.as_str())
+            .map(str::to_owned),
+        from,
+        to,
+        cc: Vec::new(),
+        message_id: None,
+    }
+}
+
+/// Parse `Name <email>` (or a bare `email`) into an IMAP address.
+fn parse_address(value: &str) -> mailgw::Address {
+    let value = value.trim();
+    if let Some(open) = value.find('<')
+        && let Some(close) = value[open..].find('>')
+    {
+        let email = value[open + 1..open + close].trim().to_owned();
+        let name = value[..open].trim().trim_matches('"').trim().to_owned();
+        return mailgw::Address {
+            name: (!name.is_empty()).then_some(name),
+            email,
+        };
+    }
+    mailgw::Address {
+        name: None,
+        email: value.to_owned(),
     }
 }

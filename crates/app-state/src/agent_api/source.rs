@@ -66,6 +66,22 @@ impl AppSource {
             .await
             .map_err(|error| SourceError::Failed(error.to_string()))
     }
+
+    /// The INBOX summary rows (newest first) for the local IMAP gateway.
+    pub async fn list_inbox(&self) -> Result<serde_json::Value, SourceError> {
+        self.mail_graph()?
+            .list_mail("inbox", 50)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// The raw MIME of one message, for the IMAP gateway's body fetch.
+    pub async fn mail_mime(&self, id: &str) -> Result<Vec<u8>, SourceError> {
+        self.mail_graph()?
+            .mail_mime(id)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
 }
 
 impl TeamsSource for AppSource {
