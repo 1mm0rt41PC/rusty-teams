@@ -25,7 +25,9 @@ pub use files::{
     next_expected_start, percent_done, share_id,
 };
 pub use library::DriveEntry;
-pub use mail::{InboxMail, MailMessage, sendmail_body};
+pub use mail::{
+    InboxMail, MailMessage, OutgoingAttachment, OutgoingMessage, sendmail_body, sendmail_rich_body,
+};
 pub use mailbox::{
     MailboxWorkingHours, OutlookCategory, parse_master_categories, parse_working_hours,
     working_hours_body,

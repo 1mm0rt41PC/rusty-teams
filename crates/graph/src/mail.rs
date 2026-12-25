@@ -17,6 +17,7 @@
 //! `outlook.office.com` matches the `office.com` domain rule in
 //! `session::trusted_url::MICROSOFT_HOSTS`, so the native transport sends it.
 
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use session::{Method, Scope};
@@ -324,6 +325,41 @@ impl Graph {
             .await?;
         Ok(())
     }
+
+    /// Sends a message with Cc/Bcc, an HTML or text body and attachments (used by
+    /// the local SMTP gateway, which submits whole MIME messages). Saved to Sent
+    /// Items. `202 Accepted`; a non-2xx is returned as error.
+    pub async fn send_message(&self, message: &OutgoingMessage) -> Result<()> {
+        self.session()
+            .request(
+                Method::Post,
+                &format!("{API}/me/sendmail"),
+                &Self::mail_scope("Mail.Send"),
+                Some(sendmail_rich_body(message)),
+            )
+            .await?;
+        Ok(())
+    }
+}
+
+/// A message to send through [`Graph::send_message`]. Richer than the plain
+/// `send_mail`: Cc/Bcc, an HTML body, and file attachments.
+#[derive(Debug, Clone, Default)]
+pub struct OutgoingMessage {
+    pub to: Vec<String>,
+    pub cc: Vec<String>,
+    pub bcc: Vec<String>,
+    pub subject: String,
+    pub text: Option<String>,
+    pub html: Option<String>,
+    pub attachments: Vec<OutgoingAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct OutgoingAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
 }
 
 /// The `$search` value for a user query. Outlook needs the KQL expression
@@ -360,6 +396,52 @@ fn draft_body(to: &[String], subject: &str, body: &str) -> Value {
         "Body": { "ContentType": "Text", "Content": body },
         "ToRecipients": recipients,
     })
+}
+
+/// The Outlook REST v2.0 `sendmail` payload for an [`OutgoingMessage`].
+pub fn sendmail_rich_body(message: &OutgoingMessage) -> Value {
+    json!({
+        "Message": message_resource(message),
+        "SaveToSentItems": "true",
+    })
+}
+
+fn message_resource(message: &OutgoingMessage) -> Value {
+    let recipients = |addresses: &[String]| -> Vec<Value> {
+        addresses
+            .iter()
+            .map(|address| json!({ "EmailAddress": { "Address": address } }))
+            .collect()
+    };
+    // Outlook takes one body; prefer HTML when the client sent both.
+    let (content_type, content) = match (&message.html, &message.text) {
+        (Some(html), _) => ("HTML", html.as_str()),
+        (None, Some(text)) => ("Text", text.as_str()),
+        (None, None) => ("Text", ""),
+    };
+    let mut resource = json!({
+        "Subject": message.subject,
+        "Body": { "ContentType": content_type, "Content": content },
+        "ToRecipients": recipients(&message.to),
+        "CcRecipients": recipients(&message.cc),
+        "BccRecipients": recipients(&message.bcc),
+    });
+    if !message.attachments.is_empty() {
+        let attachments: Vec<Value> = message
+            .attachments
+            .iter()
+            .map(|attachment| {
+                json!({
+                    "@odata.type": "#Microsoft.OutlookServices.FileAttachment",
+                    "Name": attachment.filename,
+                    "ContentType": attachment.content_type,
+                    "ContentBytes": BASE64_STANDARD.encode(&attachment.bytes),
+                })
+            })
+            .collect();
+        resource["Attachments"] = Value::Array(attachments);
+    }
+    resource
 }
 
 fn reshape_folders(body: &Value) -> Vec<Value> {
@@ -574,6 +656,55 @@ mod tests {
         assert_eq!(recipients.len(), 2);
         assert_eq!(recipients[0]["EmailAddress"]["Address"], "a@b.com");
         assert_eq!(recipients[1]["EmailAddress"]["Address"], "c@d.com");
+    }
+
+    #[test]
+    fn rich_body_carries_cc_bcc_html_and_attachments() {
+        let message = OutgoingMessage {
+            to: vec!["a@b.com".to_owned()],
+            cc: vec!["c@d.com".to_owned()],
+            bcc: vec!["e@f.com".to_owned()],
+            subject: "Hi".to_owned(),
+            text: Some("plain".to_owned()),
+            html: Some("<p>rich</p>".to_owned()),
+            attachments: vec![OutgoingAttachment {
+                filename: "note.txt".to_owned(),
+                content_type: "text/plain".to_owned(),
+                bytes: b"hello".to_vec(),
+            }],
+        };
+        let body = sendmail_rich_body(&message);
+        let msg = &body["Message"];
+        // HTML wins when both bodies are present.
+        assert_eq!(msg["Body"]["ContentType"], "HTML");
+        assert_eq!(msg["Body"]["Content"], "<p>rich</p>");
+        assert_eq!(msg["CcRecipients"][0]["EmailAddress"]["Address"], "c@d.com");
+        assert_eq!(
+            msg["BccRecipients"][0]["EmailAddress"]["Address"],
+            "e@f.com"
+        );
+        let attachment = &msg["Attachments"][0];
+        assert_eq!(
+            attachment["@odata.type"],
+            "#Microsoft.OutlookServices.FileAttachment"
+        );
+        assert_eq!(attachment["Name"], "note.txt");
+        assert_eq!(attachment["ContentBytes"], BASE64_STANDARD.encode(b"hello"));
+        assert_eq!(body["SaveToSentItems"], "true");
+    }
+
+    #[test]
+    fn rich_body_falls_back_to_text_without_html() {
+        let message = OutgoingMessage {
+            to: vec!["a@b.com".to_owned()],
+            subject: "Hi".to_owned(),
+            text: Some("plain".to_owned()),
+            ..Default::default()
+        };
+        let body = sendmail_rich_body(&message);
+        assert_eq!(body["Message"]["Body"]["ContentType"], "Text");
+        assert_eq!(body["Message"]["Body"]["Content"], "plain");
+        assert!(body["Message"]["Attachments"].is_null());
     }
 
     #[test]
