@@ -15,8 +15,7 @@
 use std::fmt;
 use std::future::Future;
 
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 
 use crate::auth::Credentials;
 
@@ -115,12 +114,16 @@ impl PushStr for Vec<u8> {
 
 /// Serve one IMAP connection until the client logs out or disconnects. `stream`
 /// must be a loopback connection; the caller enforces that.
-pub async fn serve_imap_connection<S: MailStore>(
-    stream: TcpStream,
+pub async fn serve_imap_connection<IO, S>(
+    stream: IO,
     credentials: &Credentials,
     store: &S,
-) -> std::io::Result<()> {
-    let (read_half, mut write) = stream.into_split();
+) -> std::io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    S: MailStore,
+{
+    let (read_half, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     // The greeting advertises PLAIN auth; LOGIN over loopback is accepted too.
@@ -333,17 +336,26 @@ fn handle_search(tag: &str, args: &str, by_uid: bool, session: &mut Session, out
         return;
     };
     let upper = args.to_ascii_uppercase();
-    // Only ALL (and the implicit no-criteria) is supported; anything else would
-    // silently mislead a client, so refuse it.
-    let all = upper.trim().is_empty() || upper.split_whitespace().all(|token| token == "ALL");
-    if !all {
-        out.push_str(&format!("{tag} NO only SEARCH ALL is supported\r\n"));
-        return;
-    }
+    let tokens: Vec<&str> = upper.split_whitespace().collect();
+    // The gateway is read-only and never deletes, so UNDELETED and NOT DELETED
+    // cover the whole mailbox (clients send UID SEARCH UNDELETED to list it). We
+    // answer the criteria a sync actually uses; DELETED/RECENT/NEW are empty here,
+    // SEEN/UNSEEN come from the flag. Anything else returns the whole mailbox
+    // rather than a NO, so an unfamiliar client is not left unable to sync.
+    let predicate: fn(&Message) -> bool = match tokens.as_slice() {
+        [] => |_| true,
+        ["DELETED"] | ["RECENT"] | ["NEW"] => |_| false,
+        ["UNSEEN"] => |message| !message.seen,
+        ["SEEN"] => |message| message.seen,
+        ["NOT", "DELETED"] => |_| true,
+        other if other.iter().all(|token| *token == "ALL" || *token == "UNDELETED") => |_| true,
+        _ => |_| true,
+    };
     let ids: Vec<String> = mailbox
         .messages
         .iter()
         .enumerate()
+        .filter(|(_, message)| predicate(message))
         .map(|(index, message)| {
             if by_uid {
                 message.uid.to_string()
@@ -928,6 +940,19 @@ mod tests {
             search.iter().any(|l| l.trim_end() == "* SEARCH 101 102"),
             "{search:?}"
         );
+
+        // A client lists the mailbox with UID SEARCH UNDELETED; the read-only
+        // gateway never deletes, so it returns every message.
+        write
+            .write_all(b"a3b UID SEARCH UNDELETED\r\n")
+            .await
+            .unwrap();
+        let undeleted = until_tag(&mut reader, "a3b").await;
+        assert!(
+            undeleted.iter().any(|l| l.trim_end() == "* SEARCH 101 102"),
+            "{undeleted:?}"
+        );
+        assert!(undeleted.last().unwrap().starts_with("a3b OK SEARCH"));
 
         write
             .write_all(b"a4 UID FETCH 101 (FLAGS RFC822.SIZE ENVELOPE)\r\n")

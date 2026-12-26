@@ -15,6 +15,7 @@ mod auth;
 mod imap;
 mod outgoing;
 mod smtp;
+mod tls;
 
 pub use auth::Credentials;
 pub use imap::{
@@ -22,3 +23,4 @@ pub use imap::{
 };
 pub use outgoing::{Attachment, OutgoingMail, ParseError, parse};
 pub use smtp::{GatewayHandle, MailSender, SendError, serve_connection, start, start_imap};
+pub use tls::{SelfSigned, TlsConfig, TlsError, generate_self_signed, server_config_from_pem};

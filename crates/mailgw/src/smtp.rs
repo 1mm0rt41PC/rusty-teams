@@ -2,8 +2,10 @@ use std::future::Future;
 use std::net::SocketAddr;
 
 use base64::prelude::{BASE64_STANDARD, Engine as _};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::net::TcpListener;
+
+use crate::tls::TlsConfig;
 use tokio::sync::oneshot;
 
 use crate::auth::Credentials;
@@ -73,10 +75,11 @@ pub async fn start<S: MailSender>(
     addr: SocketAddr,
     credentials: Credentials,
     sender: S,
+    tls: Option<TlsConfig>,
 ) -> std::io::Result<GatewayHandle> {
     let listener = TcpListener::bind(addr).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(accept_loop(listener, credentials, sender, shutdown_rx));
+    let task = tokio::spawn(accept_loop(listener, credentials, sender, tls, shutdown_rx));
     Ok(GatewayHandle {
         shutdown: Some(shutdown_tx),
         task: Some(task),
@@ -87,17 +90,31 @@ async fn accept_loop<S: MailSender>(
     listener: TcpListener,
     credentials: Credentials,
     sender: S,
+    tls: Option<TlsConfig>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
+    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     loop {
         tokio::select! {
             _ = &mut shutdown => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _peer)) => {
+                    let _ = stream.set_nodelay(true);
                     let credentials = credentials.clone();
                     let sender = sender.clone();
+                    let acceptor = acceptor.clone();
                     tokio::spawn(async move {
-                        if let Err(error) = serve_connection(stream, &credentials, &sender).await {
+                        let result = match acceptor {
+                            Some(acceptor) => match acceptor.accept(stream).await {
+                                Ok(stream) => serve_connection(stream, &credentials, &sender).await,
+                                Err(error) => {
+                                    log::debug!("mailgw: smtp tls handshake failed: {error}");
+                                    return;
+                                }
+                            },
+                            None => serve_connection(stream, &credentials, &sender).await,
+                        };
+                        if let Err(error) = result {
                             log::debug!("mailgw: smtp connection ended: {error}");
                         }
                     });
@@ -118,10 +135,11 @@ pub async fn start_imap<S: crate::imap::MailStore>(
     addr: SocketAddr,
     credentials: Credentials,
     store: S,
+    tls: Option<TlsConfig>,
 ) -> std::io::Result<GatewayHandle> {
     let listener = TcpListener::bind(addr).await?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let task = tokio::spawn(imap_accept_loop(listener, credentials, store, shutdown_rx));
+    let task = tokio::spawn(imap_accept_loop(listener, credentials, store, tls, shutdown_rx));
     Ok(GatewayHandle {
         shutdown: Some(shutdown_tx),
         task: Some(task),
@@ -132,19 +150,36 @@ async fn imap_accept_loop<S: crate::imap::MailStore>(
     listener: TcpListener,
     credentials: Credentials,
     store: S,
+    tls: Option<TlsConfig>,
     mut shutdown: oneshot::Receiver<()>,
 ) {
+    let acceptor = tls.map(tokio_rustls::TlsAcceptor::from);
     loop {
         tokio::select! {
             _ = &mut shutdown => return,
             accepted = listener.accept() => match accepted {
                 Ok((stream, _peer)) => {
+                    let _ = stream.set_nodelay(true);
                     let credentials = credentials.clone();
                     let store = store.clone();
+                    let acceptor = acceptor.clone();
                     tokio::spawn(async move {
-                        if let Err(error) =
-                            crate::imap::serve_imap_connection(stream, &credentials, &store).await
-                        {
+                        let result = match acceptor {
+                            Some(acceptor) => match acceptor.accept(stream).await {
+                                Ok(stream) => {
+                                    crate::imap::serve_imap_connection(stream, &credentials, &store)
+                                        .await
+                                }
+                                Err(error) => {
+                                    log::debug!("mailgw: imap tls handshake failed: {error}");
+                                    return;
+                                }
+                            },
+                            None => {
+                                crate::imap::serve_imap_connection(stream, &credentials, &store).await
+                            }
+                        };
+                        if let Err(error) = result {
                             log::debug!("mailgw: imap connection ended: {error}");
                         }
                     });
@@ -174,13 +209,16 @@ impl Session {
 
 /// Drive one SMTP session to completion. Returns `Ok(())` on a clean QUIT or
 /// client disconnect; `Err` only on an I/O failure.
-pub async fn serve_connection<S: MailSender>(
-    stream: TcpStream,
+pub async fn serve_connection<IO, S>(
+    stream: IO,
     credentials: &Credentials,
     sender: &S,
-) -> std::io::Result<()> {
-    let _ = stream.set_nodelay(true);
-    let (read_half, mut write) = stream.into_split();
+) -> std::io::Result<()>
+where
+    IO: AsyncRead + AsyncWrite + Unpin + Send,
+    S: MailSender,
+{
+    let (read_half, mut write) = tokio::io::split(stream);
     let mut reader = BufReader::new(read_half);
 
     write.write_all(b"220 rusty-teams ESMTP ready\r\n").await?;

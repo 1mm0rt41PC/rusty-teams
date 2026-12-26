@@ -30,6 +30,19 @@ pub struct MailGatewayConfig {
     pub imap_port: u16,
     pub username: String,
     pub password: String,
+    /// Serve SMTP over implicit TLS (the client connects with SSL/TLS).
+    #[serde(default)]
+    pub smtp_tls: bool,
+    /// Serve IMAP over implicit TLS.
+    #[serde(default)]
+    pub imap_tls: bool,
+    /// The self-signed certificate (PEM) the TLS listeners present. Generated on
+    /// first use; the user trusts it in their mail client.
+    #[serde(default)]
+    pub cert_pem: String,
+    /// The private key (PEM) for `cert_pem`. A local secret, like the password.
+    #[serde(default)]
+    pub key_pem: String,
 }
 
 fn default_imap_port() -> u16 {
@@ -44,6 +57,10 @@ impl Default for MailGatewayConfig {
             imap_port: DEFAULT_IMAP_PORT,
             username: DEFAULT_USERNAME.to_owned(),
             password: generate_password(),
+            smtp_tls: false,
+            imap_tls: false,
+            cert_pem: String::new(),
+            key_pem: String::new(),
         }
     }
 }
@@ -51,6 +68,53 @@ impl Default for MailGatewayConfig {
 impl MailGatewayConfig {
     pub fn credentials(&self) -> mailgw::Credentials {
         mailgw::Credentials::new(self.username.clone(), self.password.clone())
+    }
+
+    /// Whether either side serves TLS.
+    pub fn tls_enabled(&self) -> bool {
+        self.smtp_tls || self.imap_tls
+    }
+
+    /// Generate and store a self-signed certificate if none is saved yet. Returns
+    /// whether the config changed (so the caller persists it).
+    pub fn ensure_cert(&mut self) -> bool {
+        if !self.cert_pem.is_empty() && !self.key_pem.is_empty() {
+            return false;
+        }
+        match mailgw::generate_self_signed(&["localhost".to_owned(), "127.0.0.1".to_owned()]) {
+            Ok(signed) => {
+                self.cert_pem = signed.cert_pem;
+                self.key_pem = signed.key_pem;
+                true
+            }
+            Err(error) => {
+                log::error!("mail gateway: could not generate a certificate: {error}");
+                false
+            }
+        }
+    }
+
+    fn tls_config(&self) -> Option<mailgw::TlsConfig> {
+        if self.cert_pem.is_empty() || self.key_pem.is_empty() {
+            return None;
+        }
+        match mailgw::server_config_from_pem(&self.cert_pem, &self.key_pem) {
+            Ok(config) => Some(config),
+            Err(error) => {
+                log::error!("mail gateway: the TLS certificate is unusable: {error}");
+                None
+            }
+        }
+    }
+
+    /// The TLS config for the SMTP listener, or `None` for plaintext.
+    pub fn smtp_tls_config(&self) -> Option<mailgw::TlsConfig> {
+        self.smtp_tls.then(|| self.tls_config()).flatten()
+    }
+
+    /// The TLS config for the IMAP listener, or `None` for plaintext.
+    pub fn imap_tls_config(&self) -> Option<mailgw::TlsConfig> {
+        self.imap_tls.then(|| self.tls_config()).flatten()
     }
 }
 

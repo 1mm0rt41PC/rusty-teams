@@ -87,6 +87,7 @@ enum Copied {
     Token,
     GatewayUser,
     GatewayPassword,
+    GatewayCert,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -434,6 +435,10 @@ impl McpView {
             gateway_warning("SMTP", &smtp_status).or_else(|| gateway_warning("IMAP", &imap_status));
         let username = config.username.clone();
         let password = config.password.clone();
+        let smtp_tls = config.smtp_tls;
+        let imap_tls = config.imap_tls;
+        let cert_pem = config.cert_pem.clone();
+        let tls_enabled = config.tls_enabled() && !cert_pem.is_empty();
         let regenerate = small_button(
             "mail-gw-password-new",
             tr("settings.mail_gateway.new_password"),
@@ -507,6 +512,53 @@ impl McpView {
                 ],
                 cx,
             ))
+            .child(
+                toggle_row(
+                    "mail-gw-smtp-tls",
+                    tr("settings.mail_gateway.smtp_tls"),
+                    if smtp_tls {
+                        tr("settings.mail_gateway.tls_on")
+                    } else {
+                        tr("settings.mail_gateway.tls_off")
+                    },
+                    theme::text_muted(),
+                    smtp_tls,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    agent_api::update_gateway_config(cx, move |config| config.smtp_tls = !smtp_tls)
+                })),
+            )
+            .child(
+                toggle_row(
+                    "mail-gw-imap-tls",
+                    tr("settings.mail_gateway.imap_tls"),
+                    if imap_tls {
+                        tr("settings.mail_gateway.tls_on")
+                    } else {
+                        tr("settings.mail_gateway.tls_off")
+                    },
+                    theme::text_muted(),
+                    imap_tls,
+                )
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    agent_api::update_gateway_config(cx, move |config| config.imap_tls = !imap_tls)
+                })),
+            )
+            .when(tls_enabled, |column| {
+                column
+                    .child(self.field_row(
+                        tr("settings.mail_gateway.certificate"),
+                        tr("settings.mail_gateway.certificate_value"),
+                        vec![self.copy_button(
+                            "mail-gw-cert-copy",
+                            Copied::GatewayCert,
+                            cert_pem.clone(),
+                            cx,
+                        )],
+                        cx,
+                    ))
+                    .child(note_box(tr("settings.mail_gateway.tls_hint"), 4.))
+            })
             .child(caption(tr("settings.mail_gateway.hint")))
     }
 

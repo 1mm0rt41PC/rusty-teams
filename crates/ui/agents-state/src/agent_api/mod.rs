@@ -1092,9 +1092,13 @@ impl AgentApi {
     /// Replace the gateway config, persist it, and apply it (start/stop/restart).
     pub fn set_gateway_config(
         &mut self,
-        config: mail_gateway::MailGatewayConfig,
+        mut config: mail_gateway::MailGatewayConfig,
         cx: &mut Context<Self>,
     ) {
+        // Mint the self-signed certificate the first time TLS is turned on.
+        if config.tls_enabled() {
+            config.ensure_cert();
+        }
         self.gateway_config = config;
         mail_gateway::save_config(&self.store, &self.gateway_config);
         self.sync_gateway(cx);
@@ -1118,13 +1122,14 @@ impl AgentApi {
         let smtp_port = self.gateway_config.port;
         let sender = mail_gateway::GatewaySender::new(self.source.clone());
         let smtp_addr = std::net::SocketAddr::from(([127, 0, 0, 1], smtp_port));
+        let smtp_tls = self.gateway_config.smtp_tls_config();
         self.gateway_status = ServerStatus::Starting;
         let smtp_creds = credentials.clone();
         let receiver = runtime::spawn(async move {
             if let Some(previous) = previous_smtp {
                 previous.shutdown().await;
             }
-            mailgw::start(smtp_addr, smtp_creds, sender).await
+            mailgw::start(smtp_addr, smtp_creds, sender, smtp_tls).await
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
@@ -1140,12 +1145,13 @@ impl AgentApi {
         let imap_port = self.gateway_config.imap_port;
         let store = mail_gateway::GatewayStore::new(self.source.clone());
         let imap_addr = std::net::SocketAddr::from(([127, 0, 0, 1], imap_port));
+        let imap_tls = self.gateway_config.imap_tls_config();
         self.imap_status = ServerStatus::Starting;
         let receiver = runtime::spawn(async move {
             if let Some(previous) = previous_imap {
                 previous.shutdown().await;
             }
-            mailgw::start_imap(imap_addr, credentials, store).await
+            mailgw::start_imap(imap_addr, credentials, store, imap_tls).await
         });
         cx.spawn(async move |this, cx| {
             let Ok(result) = receiver.await else {
