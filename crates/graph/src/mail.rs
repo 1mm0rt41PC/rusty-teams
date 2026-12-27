@@ -316,6 +316,20 @@ impl Graph {
         Ok(json!({ "id": new_id, "destination": destination }))
     }
 
+    /// Deletes a message by id: Outlook moves it to Deleted Items, or removes it
+    /// for good if it is already there. Used by the IMAP gateway's EXPUNGE.
+    pub async fn delete_mail(&self, id: &str) -> Result<()> {
+        let url = format!("{API}/me/messages/{}", segment(id));
+        let answer = self
+            .session()
+            .request(Method::Delete, &url, &Self::mail_scope(READ_WRITE), None)
+            .await?;
+        if !answer.is_success() {
+            return Err(session::Error::api(answer.status, &url, answer.body).into());
+        }
+        Ok(())
+    }
+
     /// Creates a draft (an unsent message) in the Drafts folder and returns its
     /// id, so it can then be moved or edited. `to` are SMTP addresses.
     pub async fn create_draft(&self, to: &[String], subject: &str, body: &str) -> Result<Value> {

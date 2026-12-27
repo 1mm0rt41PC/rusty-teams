@@ -124,6 +124,15 @@ impl AppSource {
             .map_err(|error| SourceError::Failed(error.to_string()))
     }
 
+    /// Delete a message by id, for the IMAP gateway's EXPUNGE (moves it to Deleted
+    /// Items, or removes it for good if already there).
+    pub async fn delete_mail(&self, id: &str) -> Result<(), SourceError> {
+        self.mail_graph()?
+            .delete_mail(id)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
     /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
     fn calendar_api(&self) -> Result<Calendar, SourceError> {
         let session = self.engine()?.remote().session();

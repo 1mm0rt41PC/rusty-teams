@@ -472,6 +472,21 @@ impl mailgw::MailStore for GatewayStore {
         }
         Ok(())
     }
+
+    async fn delete_message(&self, _folder: String, uid: u32) -> Result<(), mailgw::StoreError> {
+        // The selected folder's UID -> message id index was filled by open().
+        let id = {
+            let index = self.index.lock().unwrap();
+            index.get(&uid).cloned()
+        };
+        let Some(id) = id else {
+            return Err(mailgw::StoreError::new("unknown message"));
+        };
+        self.source
+            .delete_mail(&id)
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))
+    }
 }
 
 /// A stable-while-unchanged UIDVALIDITY: any change to the ordered id list

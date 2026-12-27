@@ -1,11 +1,12 @@
-//! A minimal, mostly read-only IMAP server for the local mail gateway.
+//! A minimal IMAP server for the local mail gateway.
 //!
-//! It speaks enough of IMAP4rev1 for a normal mail client to browse and read
-//! the signed-in mailbox over loopback: `CAPABILITY`, `LOGIN`, `LIST`/`LSUB`,
-//! `SELECT`/`EXAMINE`, `SEARCH`, `FETCH`/`UID FETCH`, `CREATE`, `NOOP`, `CLOSE`,
-//! `LOGOUT`. `CREATE` makes a mail folder; everything else that would change the
-//! mailbox or messages (`APPEND`, `STORE`, `EXPUNGE`, `DELETE`, `COPY`, ...) is
-//! refused. Messages are read-only, and the account token stays inside the app.
+//! It speaks enough of IMAP4rev1 for a normal mail client to browse, read and
+//! prune the signed-in mailbox over loopback: `CAPABILITY`, `LOGIN`, `LIST`/`LSUB`,
+//! `STATUS`, `SELECT`/`EXAMINE`, `SEARCH`, `FETCH`/`UID FETCH`, `CREATE`,
+//! `STORE`/`UID STORE` (the `\Deleted` flag only), `EXPUNGE`/`UID EXPUNGE`,
+//! `CLOSE`, `NOOP`, `LOGOUT`. `CREATE` makes a folder; `STORE \Deleted` + `EXPUNGE`
+//! delete messages through the mailbox. Other mutations (`APPEND`, `DELETE`,
+//! `RENAME`, `COPY`, ...) are refused, and the account token stays inside the app.
 //!
 //! The mailbox data comes from a [`MailStore`], implemented by the app against
 //! the Outlook token. Command arguments are parsed line-based (quoted strings
@@ -50,6 +51,19 @@ pub trait MailStore: Clone + Send + Sync + 'static {
     /// with its own per-connection state should override to avoid side effects.
     fn status(&self, folder: String) -> impl Future<Output = Result<MailboxStatus, StoreError>> + Send {
         async move { self.open(folder).await.map(|mailbox| MailboxStatus::from_mailbox(&mailbox)) }
+    }
+
+    /// Delete one message (by its UID in the selected folder), for EXPUNGE. The
+    /// default refuses it (read-only); a store that supports it overrides this.
+    fn delete_message(
+        &self,
+        folder: String,
+        uid: u32,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (folder, uid);
+            Err(StoreError::new("the gateway mailbox is read-only"))
+        }
     }
 }
 
@@ -211,6 +225,8 @@ where
 struct Session {
     authenticated: bool,
     selected: Option<(String, Mailbox)>,
+    /// UIDs the client flagged `\Deleted` in the selected folder, removed on EXPUNGE.
+    deleted: std::collections::HashSet<u32>,
 }
 
 impl Session {
@@ -218,6 +234,7 @@ impl Session {
         Session {
             authenticated: false,
             selected: None,
+            deleted: std::collections::HashSet::new(),
         }
     }
 }
@@ -273,7 +290,10 @@ async fn handle_command<S: MailStore>(
             true
         }
         "CLOSE" => {
+            // CLOSE expunges flagged messages silently, then unselects.
+            let _ = perform_expunge(store, session).await;
             session.selected = None;
+            session.deleted.clear();
             out.push_str(&format!("{tag} OK CLOSE completed\r\n"));
             true
         }
@@ -285,11 +305,21 @@ async fn handle_command<S: MailStore>(
             handle_fetch(tag, args, false, store, session, out).await;
             true
         }
+        "STORE" => {
+            handle_store(tag, args, false, session, out);
+            true
+        }
+        "EXPUNGE" => {
+            handle_expunge(tag, store, session, out).await;
+            true
+        }
         "UID" => {
             let (sub, uid_args) = split_word(args);
             match sub.to_ascii_uppercase().as_str() {
                 "FETCH" => handle_fetch(tag, uid_args, true, store, session, out).await,
                 "SEARCH" => handle_search(tag, uid_args, true, session, out),
+                "STORE" => handle_store(tag, uid_args, true, session, out),
+                "EXPUNGE" => handle_expunge(tag, store, session, out).await,
                 other => {
                     out.push_str(&format!("{tag} BAD UID {other} not supported\r\n"));
                 }
@@ -305,8 +335,7 @@ async fn handle_command<S: MailStore>(
             true
         }
         // Anything else that would modify the mailbox, or that we don't implement.
-        "APPEND" | "STORE" | "EXPUNGE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE"
-        | "COPY" => {
+        "APPEND" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE" | "COPY" => {
             out.push_str(&format!("{tag} NO the gateway mailbox is read-only\r\n"));
             true
         }
@@ -375,6 +404,119 @@ async fn handle_status<S: MailStore>(tag: &str, args: &str, store: &S, out: &mut
     out.push_str(&format!("{tag} OK STATUS completed\r\n"));
 }
 
+/// STORE / UID STORE: the gateway only tracks the `\Deleted` flag (for EXPUNGE);
+/// other flag changes are accepted but not persisted (messages are read-only).
+fn handle_store(tag: &str, args: &str, by_uid: bool, session: &mut Session, out: &mut Vec<u8>) {
+    let Some((_, mailbox)) = session.selected.as_ref() else {
+        out.push_str(&format!("{tag} NO no mailbox selected\r\n"));
+        return;
+    };
+    let (set_str, rest) = split_word(args);
+    let Some(set) = SequenceSet::parse(set_str) else {
+        out.push_str(&format!("{tag} BAD cannot parse the message set\r\n"));
+        return;
+    };
+    let (op, flags) = split_word(rest);
+    let op = op.to_ascii_uppercase();
+    let silent = op.ends_with(".SILENT");
+    let touches_deleted = flags.to_ascii_uppercase().contains("\\DELETED");
+    let removing = op.starts_with('-');
+    let max_key = if by_uid {
+        mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0)
+    } else {
+        mailbox.messages.len() as u32
+    };
+    // (seq, uid, seen) of the affected messages; owned so the mailbox borrow ends.
+    let affected: Vec<(usize, u32, bool)> = mailbox
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(index, message)| {
+            let key = if by_uid { message.uid } else { (index + 1) as u32 };
+            set.contains(key, max_key)
+        })
+        .map(|(index, message)| (index + 1, message.uid, message.seen))
+        .collect();
+
+    if touches_deleted {
+        for (_, uid, _) in &affected {
+            if removing {
+                session.deleted.remove(uid);
+            } else {
+                session.deleted.insert(*uid);
+            }
+        }
+    }
+    if !silent {
+        for (seq, uid, seen) in &affected {
+            let mut names: Vec<&str> = Vec::new();
+            if *seen {
+                names.push("\\Seen");
+            }
+            if session.deleted.contains(uid) {
+                names.push("\\Deleted");
+            }
+            out.push_str(&format!("* {seq} FETCH (FLAGS ({}))\r\n", names.join(" ")));
+        }
+    }
+    out.push_str(&format!("{tag} OK STORE completed\r\n"));
+}
+
+/// Delete the messages flagged `\Deleted` in the selected folder, through the
+/// store, and return their sequence numbers (highest first) for EXPUNGE replies.
+async fn perform_expunge<S: MailStore>(
+    store: &S,
+    session: &mut Session,
+) -> Result<Vec<usize>, String> {
+    let Some((folder, mailbox)) = session.selected.as_ref() else {
+        return Ok(Vec::new());
+    };
+    let mut victims: Vec<(usize, u32)> = mailbox
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| session.deleted.contains(&message.uid))
+        .map(|(index, message)| (index + 1, message.uid))
+        .collect();
+    if victims.is_empty() {
+        return Ok(Vec::new());
+    }
+    let folder = folder.clone();
+    let uids: Vec<u32> = victims.iter().map(|(_, uid)| *uid).collect();
+    for uid in &uids {
+        store
+            .delete_message(folder.clone(), *uid)
+            .await
+            .map_err(|error| error.to_string())?;
+    }
+    if let Some((_, mailbox)) = session.selected.as_mut() {
+        mailbox.messages.retain(|message| !uids.contains(&message.uid));
+    }
+    for uid in &uids {
+        session.deleted.remove(uid);
+    }
+    // Report highest sequence number first, so lower ones keep their numbers.
+    victims.sort_by(|a, b| b.0.cmp(&a.0));
+    Ok(victims.into_iter().map(|(seq, _)| seq).collect())
+}
+
+async fn handle_expunge<S: MailStore>(
+    tag: &str,
+    store: &S,
+    session: &mut Session,
+    out: &mut Vec<u8>,
+) {
+    match perform_expunge(store, session).await {
+        Ok(seqs) => {
+            for seq in seqs {
+                out.push_str(&format!("* {seq} EXPUNGE\r\n"));
+            }
+            out.push_str(&format!("{tag} OK EXPUNGE completed\r\n"));
+        }
+        Err(error) => out.push_str(&format!("{tag} NO {error}\r\n")),
+    }
+}
+
 async fn handle_create<S: MailStore>(tag: &str, args: &str, store: &S, out: &mut Vec<u8>) {
     let Some(name) = parse_astring(args.trim()).0 else {
         out.push_str(&format!("{tag} BAD CREATE needs a mailbox name\r\n"));
@@ -423,14 +565,22 @@ async fn handle_select<S: MailStore>(
             let exists = mailbox.messages.len();
             let uid_next = mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0) + 1;
             let uid_validity = mailbox.uid_validity;
+            // SELECT opens read-write so a client may delete (STORE \Deleted +
+            // EXPUNGE); EXAMINE stays read-only. Only \Deleted persists.
+            let writable = word.eq_ignore_ascii_case("SELECT");
             out.push_str(&format!("* {exists} EXISTS\r\n"));
             out.push_str("* 0 RECENT\r\n");
-            out.push_str("* FLAGS (\\Seen)\r\n");
-            out.push_str("* OK [PERMANENTFLAGS ()] read-only\r\n");
+            out.push_str("* FLAGS (\\Seen \\Deleted)\r\n");
+            if writable {
+                out.push_str("* OK [PERMANENTFLAGS (\\Deleted)] limited writes\r\n");
+            } else {
+                out.push_str("* OK [PERMANENTFLAGS ()] read-only\r\n");
+            }
             out.push_str(&format!("* OK [UIDVALIDITY {uid_validity}] validity\r\n"));
             out.push_str(&format!("* OK [UIDNEXT {uid_next}] next uid\r\n"));
-            // The gateway never writes, so a mailbox is always READ-ONLY.
-            out.push_str(&format!("{tag} OK [READ-ONLY] {word} completed\r\n"));
+            let access = if writable { "READ-WRITE" } else { "READ-ONLY" };
+            out.push_str(&format!("{tag} OK [{access}] {word} completed\r\n"));
+            session.deleted.clear();
             session.selected = Some((name, mailbox));
         }
         Err(error) => out.push_str(&format!("{tag} NO {error}\r\n")),
@@ -1000,6 +1150,10 @@ mod tests {
         async fn create_folder(&self, _name: String) -> Result<(), StoreError> {
             Ok(())
         }
+
+        async fn delete_message(&self, _folder: String, _uid: u32) -> Result<(), StoreError> {
+            Ok(())
+        }
     }
 
     async fn start() -> SocketAddr {
@@ -1131,7 +1285,7 @@ mod tests {
             "{select:?}"
         );
         assert!(select.iter().any(|l| l.contains("[UIDVALIDITY 42]")));
-        assert!(select.last().unwrap().starts_with("a2 OK [READ-ONLY]"));
+        assert!(select.last().unwrap().starts_with("a2 OK [READ-WRITE]"));
 
         write.write_all(b"a3 UID SEARCH ALL\r\n").await.unwrap();
         let search = until_tag(&mut reader, "a3").await;
@@ -1250,17 +1404,38 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn store_is_refused_as_read_only() {
+    async fn rename_is_refused_as_read_only() {
         let addr = start().await;
         let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
         let mut reader = BufReader::new(read_half);
         login(&mut reader, &mut write).await;
-        write
-            .write_all(b"a1 STORE 1 +FLAGS (\\Seen)\r\n")
-            .await
-            .unwrap();
+        write.write_all(b"a1 RENAME Sent Archive\r\n").await.unwrap();
         let resp = until_tag(&mut reader, "a1").await;
         assert!(resp.last().unwrap().contains("read-only"), "{resp:?}");
+    }
+
+    #[tokio::test]
+    async fn store_deleted_then_expunge_removes_the_message() {
+        let addr = start().await;
+        let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(read_half);
+        login(&mut reader, &mut write).await;
+        write.write_all(b"a1 SELECT INBOX\r\n").await.unwrap();
+        until_tag(&mut reader, "a1").await;
+        // Flag the first message (UID 101) deleted, then expunge it.
+        write
+            .write_all(b"a2 UID STORE 101 +FLAGS (\\Deleted)\r\n")
+            .await
+            .unwrap();
+        let store = until_tag(&mut reader, "a2").await;
+        assert!(store.last().unwrap().starts_with("a2 OK"), "{store:?}");
+        write.write_all(b"a3 EXPUNGE\r\n").await.unwrap();
+        let expunge = until_tag(&mut reader, "a3").await;
+        assert!(
+            expunge.iter().any(|l| l.trim_end() == "* 1 EXPUNGE"),
+            "{expunge:?}"
+        );
+        assert!(expunge.last().unwrap().starts_with("a3 OK EXPUNGE"), "{expunge:?}");
     }
 
     #[tokio::test]
