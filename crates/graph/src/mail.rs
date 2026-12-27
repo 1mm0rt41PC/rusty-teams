@@ -239,6 +239,30 @@ impl Graph {
         Ok(json!({ "folders": out }))
     }
 
+    /// Resolve the ids of the standard mail folders, as `{ well-known name: id }`
+    /// (e.g. `{"inbox": "...", "sentitems": "..."}`). A folder that does not exist
+    /// is simply absent. Lets the IMAP gateway mark special-use folders.
+    pub async fn well_known_folder_ids(&self) -> Result<Value> {
+        const NAMES: [&str; 6] = [
+            "inbox",
+            "sentitems",
+            "drafts",
+            "archive",
+            "junkemail",
+            "deleteditems",
+        ];
+        let mut map = serde_json::Map::new();
+        for name in NAMES {
+            let url = format!("{API}/me/mailfolders/{name}?$select=Id");
+            if let Ok(body) = self.outlook_get(&url).await
+                && let Some(id) = body.get("Id").and_then(Value::as_str)
+            {
+                map.insert(name.to_owned(), json!(id));
+            }
+        }
+        Ok(Value::Object(map))
+    }
+
     /// Newest-first message rows of one folder (a well-known name such as
     /// `inbox`/`archive`/`sentitems`, or a folder id from [`Graph::mail_folders`]).
     /// Summary only — no body; use [`Graph::get_mail`] for the full message.

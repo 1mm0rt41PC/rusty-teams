@@ -188,6 +188,18 @@ pub struct GatewayStore {
     /// across connections: it is the same mailbox, and a folder created on one
     /// connection is then selectable on another.
     folders: Arc<Mutex<HashMap<String, String>>>,
+    /// The standard folders (resolved once), to mark special-use and drop the
+    /// duplicate inbox entry.
+    well_known: Arc<Mutex<Option<WellKnownFolders>>>,
+}
+
+/// The standard mail folders, mapped to what the IMAP gateway needs.
+#[derive(Clone, Default)]
+struct WellKnownFolders {
+    /// The inbox's Graph id (listed as INBOX, never under its display name).
+    inbox_id: Option<String>,
+    /// Folder id -> IMAP special-use attribute (`\Sent`, `\Drafts`, ...).
+    special: HashMap<String, String>,
 }
 
 impl GatewayStore {
@@ -196,38 +208,102 @@ impl GatewayStore {
             source,
             index: Arc::new(Mutex::new(HashMap::new())),
             folders: Arc::new(Mutex::new(HashMap::new())),
+            well_known: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// Fetch the mailbox folders, refresh the name->id map, and return them as
-    /// IMAP folders. INBOX is always present and listed as "INBOX".
+    /// Resolve (once, then cached) the standard folders.
+    async fn well_known(&self) -> WellKnownFolders {
+        if let Some(cached) = self.well_known.lock().unwrap().clone() {
+            return cached;
+        }
+        let mut well_known = WellKnownFolders::default();
+        if let Ok(map) = self.source.well_known_folders().await {
+            let id_of = |role: &str| {
+                map.get(role)
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned)
+            };
+            well_known.inbox_id = id_of("inbox");
+            for (role, attribute) in [
+                ("sentitems", "\\Sent"),
+                ("drafts", "\\Drafts"),
+                ("archive", "\\Archive"),
+                ("junkemail", "\\Junk"),
+                ("deleteditems", "\\Trash"),
+            ] {
+                if let Some(id) = id_of(role) {
+                    well_known.special.insert(id, attribute.to_owned());
+                }
+            }
+        }
+        *self.well_known.lock().unwrap() = Some(well_known.clone());
+        well_known
+    }
+
+    /// Fetch the full folder tree, refresh the name->id map, and return the IMAP
+    /// mailbox list. INBOX is always present (listed as "INBOX", never under its
+    /// display name); the other standard folders carry their special-use flag so a
+    /// client maps them to its own Sent/Drafts/... instead of showing duplicates.
     async fn load_folders(&self) -> Result<Vec<mailgw::Folder>, mailgw::StoreError> {
-        let listing = self
+        let tree = self
             .source
-            .folder_list()
+            .folder_tree()
             .await
             .map_err(|error| mailgw::StoreError::new(error.to_string()))?;
-        let rows = listing
+        let rows = tree
             .get("folders")
             .and_then(|value| value.as_array())
             .cloned()
             .unwrap_or_default();
+        let well_known = self.well_known().await;
+        // Every folder path (each ends with '/'), to flag which ones have children.
+        let paths: Vec<String> = rows
+            .iter()
+            .filter_map(|row| row.get("path").and_then(|value| value.as_str()))
+            .map(str::to_owned)
+            .collect();
+
         let mut folders = vec![mailgw::Folder {
             name: "INBOX".to_owned(),
+            attributes: Vec::new(),
         }];
         let mut map = self.folders.lock().unwrap();
-        map.insert("INBOX".to_owned(), "inbox".to_owned());
+        map.clear();
+        map.insert(
+            "INBOX".to_owned(),
+            well_known.inbox_id.clone().unwrap_or_else(|| "inbox".to_owned()),
+        );
         for row in &rows {
-            let name = row.get("name").and_then(|value| value.as_str()).unwrap_or_default();
+            let path = row.get("path").and_then(|value| value.as_str()).unwrap_or_default();
             let id = row.get("id").and_then(|value| value.as_str()).unwrap_or_default();
-            // Skip the inbox itself (listed as INBOX) and any unusable entry.
-            if name.is_empty() || id.is_empty() || name.eq_ignore_ascii_case("inbox") {
+            if path.is_empty() || id.is_empty() {
                 continue;
             }
-            map.insert(name.to_owned(), id.to_owned());
-            folders.push(mailgw::Folder {
-                name: name.to_owned(),
-            });
+            // The inbox is listed only as INBOX.
+            if well_known.inbox_id.as_deref() == Some(id) {
+                continue;
+            }
+            // "/Parent/Child/" -> "Parent/Child" (IMAP uses "/" as the separator).
+            let name = path.trim_matches('/').to_owned();
+            if name.is_empty() {
+                continue;
+            }
+            let mut attributes = Vec::new();
+            if let Some(attribute) = well_known.special.get(id) {
+                attributes.push(attribute.clone());
+            }
+            let has_children = paths.iter().any(|other| other != path && other.starts_with(path));
+            attributes.push(
+                if has_children {
+                    "\\HasChildren"
+                } else {
+                    "\\HasNoChildren"
+                }
+                .to_owned(),
+            );
+            map.insert(name.clone(), id.to_owned());
+            folders.push(mailgw::Folder { name, attributes });
         }
         Ok(folders)
     }
@@ -253,6 +329,7 @@ impl Clone for GatewayStore {
             source: self.source.clone(),
             index: Arc::new(Mutex::new(HashMap::new())),
             folders: self.folders.clone(),
+            well_known: self.well_known.clone(),
         }
     }
 }

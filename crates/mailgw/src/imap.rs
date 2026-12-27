@@ -67,6 +67,10 @@ impl std::error::Error for StoreError {}
 #[derive(Clone, Debug)]
 pub struct Folder {
     pub name: String,
+    /// IMAP LIST attributes for this mailbox, e.g. `\Sent`, `\Drafts`, `\Archive`,
+    /// `\Junk`, `\Trash` (RFC 6154 special-use) and `\HasChildren` /
+    /// `\HasNoChildren`. Empty defaults to `\HasNoChildren`.
+    pub attributes: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -315,8 +319,13 @@ async fn handle_list<S: MailStore>(tag: &str, word: &str, store: &S, out: &mut V
     match store.folders().await {
         Ok(folders) => {
             for folder in &folders {
+                let attributes = if folder.attributes.is_empty() {
+                    "\\HasNoChildren".to_owned()
+                } else {
+                    folder.attributes.join(" ")
+                };
                 out.push_str(&format!(
-                    "* {word} (\\HasNoChildren) \"/\" {}\r\n",
+                    "* {word} ({attributes}) \"/\" {}\r\n",
                     quoted(&folder.name)
                 ));
             }
@@ -857,9 +866,11 @@ mod tests {
             Ok(vec![
                 Folder {
                     name: "INBOX".into(),
+                    attributes: Vec::new(),
                 },
                 Folder {
                     name: "Sent".into(),
+                    attributes: vec!["\\Sent".into()],
                 },
             ])
         }

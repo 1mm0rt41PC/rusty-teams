@@ -90,10 +90,19 @@ impl AppSource {
             .map_err(|error| SourceError::Failed(error.to_string()))
     }
 
-    /// The top-level mail folders, for the IMAP gateway's folder list.
-    pub async fn folder_list(&self) -> Result<serde_json::Value, SourceError> {
+    /// The full mail folder tree (nested, each with a `/`-path), for the IMAP
+    /// gateway's folder list.
+    pub async fn folder_tree(&self) -> Result<serde_json::Value, SourceError> {
         self.mail_graph()?
-            .mail_folders()
+            .mail_folder_tree()
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// Ids of the standard folders (inbox, sentitems, ...), for special-use flags.
+    pub async fn well_known_folders(&self) -> Result<serde_json::Value, SourceError> {
+        self.mail_graph()?
+            .well_known_folder_ids()
             .await
             .map_err(|error| SourceError::Failed(error.to_string()))
     }
