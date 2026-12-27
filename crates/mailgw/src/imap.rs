@@ -45,6 +45,12 @@ pub trait MailStore: Clone + Send + Sync + 'static {
             Err(StoreError::new("the gateway mailbox is read-only"))
         }
     }
+
+    /// Counts for a folder without selecting it. The default opens it; a store
+    /// with its own per-connection state should override to avoid side effects.
+    fn status(&self, folder: String) -> impl Future<Output = Result<MailboxStatus, StoreError>> + Send {
+        async move { self.open(folder).await.map(|mailbox| MailboxStatus::from_mailbox(&mailbox)) }
+    }
 }
 
 #[derive(Debug)]
@@ -80,6 +86,29 @@ pub struct Mailbox {
     /// Messages ordered by UID ascending; the position (1-based) is the IMAP
     /// sequence number.
     pub messages: Vec<Message>,
+}
+
+/// Counts for a folder without opening it, for the IMAP `STATUS` command.
+#[derive(Clone, Debug, Default)]
+pub struct MailboxStatus {
+    pub messages: u32,
+    pub recent: u32,
+    pub uid_next: u32,
+    pub uid_validity: u32,
+    pub unseen: u32,
+}
+
+impl MailboxStatus {
+    pub fn from_mailbox(mailbox: &Mailbox) -> Self {
+        let last_uid = mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0);
+        MailboxStatus {
+            messages: mailbox.messages.len() as u32,
+            recent: 0,
+            uid_next: last_uid + 1,
+            uid_validity: mailbox.uid_validity,
+            unseen: mailbox.messages.iter().filter(|m| !m.seen).count() as u32,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -267,6 +296,10 @@ async fn handle_command<S: MailStore>(
             }
             true
         }
+        "STATUS" => {
+            handle_status(tag, args, store, out).await;
+            true
+        }
         "CREATE" => {
             handle_create(tag, args, store, out).await;
             true
@@ -302,6 +335,44 @@ fn handle_login(
             out.push_str(&format!("{tag} NO LOGIN failed\r\n"));
         }
     }
+}
+
+async fn handle_status<S: MailStore>(tag: &str, args: &str, store: &S, out: &mut Vec<u8>) {
+    let (name, rest) = parse_astring(args.trim());
+    let Some(name) = name else {
+        out.push_str(&format!("{tag} BAD STATUS needs a mailbox name\r\n"));
+        return;
+    };
+    // The requested items are in parentheses, e.g. (MESSAGES UIDNEXT UNSEEN).
+    let items = rest
+        .trim()
+        .trim_start_matches('(')
+        .trim_end_matches(')')
+        .to_ascii_uppercase();
+    let status = match store.status(name.clone()).await {
+        Ok(status) => status,
+        Err(error) => {
+            out.push_str(&format!("{tag} NO {error}\r\n"));
+            return;
+        }
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for item in items.split_whitespace() {
+        match item {
+            "MESSAGES" => parts.push(format!("MESSAGES {}", status.messages)),
+            "RECENT" => parts.push(format!("RECENT {}", status.recent)),
+            "UIDNEXT" => parts.push(format!("UIDNEXT {}", status.uid_next)),
+            "UIDVALIDITY" => parts.push(format!("UIDVALIDITY {}", status.uid_validity)),
+            "UNSEEN" => parts.push(format!("UNSEEN {}", status.unseen)),
+            _ => {}
+        }
+    }
+    out.push_str(&format!(
+        "* STATUS {} ({})\r\n",
+        quoted(&name),
+        parts.join(" ")
+    ));
+    out.push_str(&format!("{tag} OK STATUS completed\r\n"));
 }
 
 async fn handle_create<S: MailStore>(tag: &str, args: &str, store: &S, out: &mut Vec<u8>) {
@@ -1204,6 +1275,24 @@ mod tests {
             resp.last().unwrap().starts_with("a1 OK CREATE"),
             "{resp:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn status_reports_counts_without_selecting() {
+        let addr = start().await;
+        let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(read_half);
+        login(&mut reader, &mut write).await;
+        write
+            .write_all(b"a1 STATUS \"INBOX\" (MESSAGES UIDNEXT UIDVALIDITY UNSEEN)\r\n")
+            .await
+            .unwrap();
+        let resp = until_tag(&mut reader, "a1").await;
+        assert!(
+            resp.iter().any(|l| l.contains("* STATUS") && l.contains("MESSAGES 2")),
+            "{resp:?}"
+        );
+        assert!(resp.last().unwrap().starts_with("a1 OK STATUS"), "{resp:?}");
     }
 
     #[test]

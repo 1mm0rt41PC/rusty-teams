@@ -19,7 +19,8 @@ mod tls;
 
 pub use auth::Credentials;
 pub use imap::{
-    Address, Envelope, Folder, MailStore, Mailbox, Message, StoreError, serve_imap_connection,
+    Address, Envelope, Folder, MailStore, Mailbox, MailboxStatus, Message, StoreError,
+    serve_imap_connection,
 };
 pub use outgoing::{Attachment, OutgoingMail, ParseError, parse};
 pub use smtp::{GatewayHandle, MailSender, SendError, serve_connection, start, start_imap};

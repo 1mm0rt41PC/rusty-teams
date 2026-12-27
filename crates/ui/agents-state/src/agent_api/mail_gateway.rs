@@ -263,10 +263,30 @@ impl GatewayStore {
             .filter_map(|row| row.get("path").and_then(|value| value.as_str()))
             .map(str::to_owned)
             .collect();
+        // In Outlook the user's folders are children of the Inbox, so they come as
+        // "/Boîte de réception/..."; that path prefix is rewritten to "INBOX/" so
+        // they nest under INBOX instead of making a duplicate inbox node.
+        let inbox_path = well_known.inbox_id.as_deref().and_then(|inbox_id| {
+            rows.iter()
+                .find(|row| row.get("id").and_then(|value| value.as_str()) == Some(inbox_id))
+                .and_then(|row| row.get("path").and_then(|value| value.as_str()))
+                .map(str::to_owned)
+        });
+        let under_inbox = |path: &str| {
+            inbox_path
+                .as_deref()
+                .filter(|prefix| path.starts_with(*prefix) && path != *prefix)
+                .map(|prefix| format!("INBOX/{}", path[prefix.len()..].trim_matches('/')))
+        };
+        let has_child = |path: &str| paths.iter().any(|other| other != path && other.starts_with(path));
 
+        let inbox_attributes = match inbox_path.as_deref() {
+            Some(prefix) if has_child(prefix) => vec!["\\HasChildren".to_owned()],
+            _ => Vec::new(),
+        };
         let mut folders = vec![mailgw::Folder {
             name: "INBOX".to_owned(),
-            attributes: Vec::new(),
+            attributes: inbox_attributes,
         }];
         let mut map = self.folders.lock().unwrap();
         map.clear();
@@ -284,8 +304,9 @@ impl GatewayStore {
             if well_known.inbox_id.as_deref() == Some(id) {
                 continue;
             }
+            // Inbox children nest under INBOX; everything else keeps its own path.
             // "/Parent/Child/" -> "Parent/Child" (IMAP uses "/" as the separator).
-            let name = path.trim_matches('/').to_owned();
+            let name = under_inbox(path).unwrap_or_else(|| path.trim_matches('/').to_owned());
             if name.is_empty() {
                 continue;
             }
@@ -293,9 +314,8 @@ impl GatewayStore {
             if let Some(attribute) = well_known.special.get(id) {
                 attributes.push(attribute.clone());
             }
-            let has_children = paths.iter().any(|other| other != path && other.starts_with(path));
             attributes.push(
-                if has_children {
+                if has_child(path) {
                     "\\HasChildren"
                 } else {
                     "\\HasNoChildren"
@@ -317,39 +337,20 @@ impl GatewayStore {
         let _ = self.load_folders().await;
         self.folders.lock().unwrap().get(name).cloned()
     }
-}
 
-impl Clone for GatewayStore {
-    fn clone(&self) -> Self {
-        // The gateway clones the store once per connection. Each clone gets its
-        // own UID->id index so concurrent clients (mail apps open several IMAP
-        // connections) never resolve a body against another connection's snapshot.
-        // The folder map is shared: it describes the one mailbox.
-        GatewayStore {
-            source: self.source.clone(),
-            index: Arc::new(Mutex::new(HashMap::new())),
-            folders: self.folders.clone(),
-            well_known: self.well_known.clone(),
-        }
-    }
-}
-
-impl mailgw::MailStore for GatewayStore {
-    async fn folders(&self) -> Result<Vec<mailgw::Folder>, mailgw::StoreError> {
-        self.load_folders().await
-    }
-
-    async fn open(&self, folder: String) -> Result<mailgw::Mailbox, mailgw::StoreError> {
+    /// List a folder's messages (ascending UID) with their message ids. Used by
+    /// both `open` (which also records the index) and `status` (counts only).
+    async fn list_messages(
+        &self,
+        folder: &str,
+    ) -> Result<(u32, Vec<mailgw::Message>, Vec<String>), mailgw::StoreError> {
         // INBOX is served directly; any other folder is resolved to its id first.
         let listing = if folder.eq_ignore_ascii_case("INBOX") {
             self.source.list_inbox().await
         } else {
-            let Some(id) = self.folder_id(&folder).await else {
+            let Some(id) = self.folder_id(folder).await else {
                 // Unknown folder: an empty, valid mailbox rather than an error.
-                return Ok(mailgw::Mailbox {
-                    uid_validity: 1,
-                    messages: Vec::new(),
-                });
+                return Ok((1, Vec::new(), Vec::new()));
             };
             self.source.list_folder(&id, 50).await
         }
@@ -386,6 +387,33 @@ impl mailgw::MailStore for GatewayStore {
             });
         }
         let uid_validity = validity_hash(&ids);
+        Ok((uid_validity, messages, ids))
+    }
+}
+
+impl Clone for GatewayStore {
+    fn clone(&self) -> Self {
+        // The gateway clones the store once per connection. Each clone gets its
+        // own UID->id index so concurrent clients (mail apps open several IMAP
+        // connections) never resolve a body against another connection's snapshot.
+        // The folder map is shared: it describes the one mailbox.
+        GatewayStore {
+            source: self.source.clone(),
+            index: Arc::new(Mutex::new(HashMap::new())),
+            folders: self.folders.clone(),
+            well_known: self.well_known.clone(),
+        }
+    }
+}
+
+impl mailgw::MailStore for GatewayStore {
+    async fn folders(&self) -> Result<Vec<mailgw::Folder>, mailgw::StoreError> {
+        self.load_folders().await
+    }
+
+    async fn open(&self, folder: String) -> Result<mailgw::Mailbox, mailgw::StoreError> {
+        let (uid_validity, messages, ids) = self.list_messages(&folder).await?;
+        // Remember UID -> message id for this connection, so body() can fetch it.
         {
             let mut index = self.index.lock().unwrap();
             index.clear();
@@ -396,6 +424,19 @@ impl mailgw::MailStore for GatewayStore {
         Ok(mailgw::Mailbox {
             uid_validity,
             messages,
+        })
+    }
+
+    async fn status(&self, folder: String) -> Result<mailgw::MailboxStatus, mailgw::StoreError> {
+        // Count without touching the UID->id index of the selected folder.
+        let (uid_validity, messages, _ids) = self.list_messages(&folder).await?;
+        let last_uid = messages.iter().map(|message| message.uid).max().unwrap_or(0);
+        Ok(mailgw::MailboxStatus {
+            messages: messages.len() as u32,
+            recent: 0,
+            uid_next: last_uid + 1,
+            uid_validity,
+            unseen: messages.iter().filter(|message| !message.seen).count() as u32,
         })
     }
 

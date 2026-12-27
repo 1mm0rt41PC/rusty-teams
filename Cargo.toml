@@ -20,7 +20,7 @@ resolver = "2"
 
 [workspace.package]
 edition = "2024"
-version = "0.12.1+1mm0rt41-261227-04"
+version = "0.12.1+1mm0rt41-261227-05"
 license = "MIT"
 publish = false
 
