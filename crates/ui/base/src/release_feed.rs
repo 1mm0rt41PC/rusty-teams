@@ -89,10 +89,20 @@ pub struct ReleaseAsset {
 struct ReleaseVersion {
     core: [u64; 3],
     pre_release: Vec<String>,
+    /// SemVer build metadata (after `+`). Strict SemVer ignores it, but the fork's
+    /// own builds share an upstream core (e.g. 0.12.1+1mm0rt41-261227-01), so it is
+    /// used to order them: a build-tagged version is newer than the plain core, and
+    /// later build identifiers (date then sequence) are newer.
+    build: Vec<String>,
 }
 
 fn parse_version(tag: &str) -> Option<ReleaseVersion> {
     let text = tag.trim().strip_prefix('v')?;
+    // Build metadata comes last (after '+'); split it off before the pre-release.
+    let (text, build_text) = match text.split_once('+') {
+        Some((version, build)) => (version, Some(build)),
+        None => (text, None),
+    };
     let (core_text, pre_text) = match text.split_once('-') {
         Some((core_text, pre_text)) => (core_text, Some(pre_text)),
         None => (text, None),
@@ -102,10 +112,35 @@ fn parse_version(tag: &str) -> Option<ReleaseVersion> {
     if parts.next().is_some() {
         return None;
     }
-    let pre_release = pre_text
-        .map(|pre_text| pre_text.split('.').map(str::to_owned).collect())
-        .unwrap_or_default();
-    Some(ReleaseVersion { core, pre_release })
+    let identifiers = |text: Option<&str>| {
+        text.map(|text| text.split('.').map(str::to_owned).collect())
+            .unwrap_or_default()
+    };
+    Some(ReleaseVersion {
+        core,
+        pre_release: identifiers(pre_text),
+        build: identifiers(build_text),
+    })
+}
+
+/// Compare two dot-separated identifier lists. `empty_is_greater` says whether an
+/// absent set ranks above a present one: true for pre-release (a final release
+/// outranks its pre-releases), false for build metadata (a build-tagged version
+/// outranks the plain core).
+fn compare_identifier_sets(left: &[String], right: &[String], empty_is_greater: bool) -> Ordering {
+    match (left.is_empty(), right.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (true, false) if empty_is_greater => Ordering::Greater,
+        (true, false) => Ordering::Less,
+        (false, true) if empty_is_greater => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => left
+            .iter()
+            .zip(right)
+            .map(|(left, right)| compare_identifiers(left, right))
+            .find(|ordering| ordering.is_ne())
+            .unwrap_or_else(|| left.len().cmp(&right.len())),
+    }
 }
 
 fn compare_identifiers(left: &str, right: &str) -> Ordering {
@@ -119,20 +154,10 @@ fn compare_identifiers(left: &str, right: &str) -> Ordering {
 
 impl Ord for ReleaseVersion {
     fn cmp(&self, other: &Self) -> Ordering {
-        self.core.cmp(&other.core).then_with(|| {
-            match (self.pre_release.is_empty(), other.pre_release.is_empty()) {
-                (true, true) => Ordering::Equal,
-                (true, false) => Ordering::Greater,
-                (false, true) => Ordering::Less,
-                (false, false) => self
-                    .pre_release
-                    .iter()
-                    .zip(&other.pre_release)
-                    .map(|(left, right)| compare_identifiers(left, right))
-                    .find(|ordering| ordering.is_ne())
-                    .unwrap_or_else(|| self.pre_release.len().cmp(&other.pre_release.len())),
-            }
-        })
+        self.core
+            .cmp(&other.core)
+            .then_with(|| compare_identifier_sets(&self.pre_release, &other.pre_release, true))
+            .then_with(|| compare_identifier_sets(&self.build, &other.build, false))
     }
 }
 
@@ -1167,6 +1192,31 @@ mod tests {
         assert!(!is_newer("v0.4.0", "v0.4.0"));
         assert!(!is_newer("v0.3.9", "v0.4.0"));
         assert!(!is_newer("garbage", "v0.4.0"));
+    }
+
+    #[test]
+    fn fork_build_metadata_orders_fork_builds() {
+        // A fork build outranks the plain upstream core it is based on.
+        assert!(is_newer("v0.12.1+1mm0rt41-261227-01", "v0.12.1"));
+        assert!(!is_newer("v0.12.1", "v0.12.1+1mm0rt41-261227-01"));
+        // Later date, then later sequence, is newer.
+        assert!(is_newer(
+            "v0.12.1+1mm0rt41-261228-01",
+            "v0.12.1+1mm0rt41-261227-01"
+        ));
+        assert!(is_newer(
+            "v0.12.1+1mm0rt41-261227-02",
+            "v0.12.1+1mm0rt41-261227-01"
+        ));
+        // The upstream core still wins over build metadata.
+        assert!(is_newer("v0.12.2", "v0.12.1+1mm0rt41-261227-01"));
+        assert!(!is_newer("v0.12.1+1mm0rt41-261227-01", "v0.12.2"));
+        // It is a real release, not a pre-release.
+        assert!(!is_prerelease_tag("v0.12.1+1mm0rt41-261227-01"));
+        assert_eq!(
+            parse_version("v0.12.1+1mm0rt41-261227-01").unwrap().core,
+            [0, 12, 1]
+        );
     }
 
     #[cfg(target_os = "linux")]

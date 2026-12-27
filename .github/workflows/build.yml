@@ -302,6 +302,15 @@ jobs:
         run: |
           set -euo pipefail
           ver="${TAG#v}"
+          # A pre-release is a SemVer pre-release (a '-' in the core, before any
+          # '+build' metadata), so a build-metadata '-' (v0.12.1+fork-261227-01)
+          # does not make it one.
+          core="${ver%%+*}"
+          if [[ "$core" == *-* ]]; then
+            echo "prerelease=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "prerelease=false" >> "$GITHUB_OUTPUT"
+          fi
           mkdir release
           missing=()
           take() {
@@ -416,7 +425,7 @@ jobs:
         with:
           files: release/*
           body_path: ${{ runner.temp }}/notes.md
-          prerelease: ${{ contains(github.ref_name, '-') }}
+          prerelease: ${{ steps.package.outputs.prerelease == 'true' }}
 
       # Points the Homebrew cask (Casks/rusty-teams.rb) at a stable release. Never moves it back.
       - name: Update Homebrew cask
