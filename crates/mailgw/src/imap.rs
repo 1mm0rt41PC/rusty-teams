@@ -439,8 +439,8 @@ async fn handle_fetch<S: MailStore>(
         if items.envelope {
             parts.push(format!("ENVELOPE {}", format_envelope(&message.envelope)));
         }
-        // A body fetch carries its own literal, so emit the line in pieces.
-        let body = if items.body {
+        // A body or header-fields fetch needs the raw MIME, fetched once.
+        let raw = if items.body || items.header_fields.is_some() {
             match store.body(folder.clone(), message.uid).await {
                 Ok(bytes) => Some(bytes),
                 Err(error) => {
@@ -454,15 +454,29 @@ async fn handle_fetch<S: MailStore>(
 
         out.push_str(&format!("* {seq} FETCH ("));
         out.push_str(&parts.join(" "));
-        if let Some(bytes) = body {
-            if !parts.is_empty() {
+        let mut wrote = !parts.is_empty();
+        // Header fields (how many clients list a mailbox): a literal of the chosen
+        // headers extracted from the raw MIME.
+        if let Some(fields) = &items.header_fields {
+            let data = extract_header_fields(raw.as_deref().unwrap_or(&[]), fields);
+            if wrote {
+                out.push(b' ');
+            }
+            wrote = true;
+            out.push_str(&format!("{} {{{}}}\r\n", items.header_fields_name, data.len()));
+            out.extend_from_slice(&data);
+        }
+        if items.body
+            && let Some(bytes) = &raw
+        {
+            if wrote {
                 out.push(b' ');
             }
             // The literal length is the exact octet count, and the bytes are
             // written verbatim (never through a String), so non-UTF-8 MIME stays
             // byte-identical and the stream frames correctly.
             out.push_str(&format!("{} {{{}}}\r\n", items.body_name, bytes.len()));
-            out.extend_from_slice(&bytes);
+            out.extend_from_slice(bytes);
         }
         out.push_str(")\r\n");
     }
@@ -479,6 +493,12 @@ struct FetchItems {
     body: bool,
     /// The response name for the body part, echoing what the client requested.
     body_name: String,
+    /// Requested header field names (upper-cased), from BODY[HEADER.FIELDS (...)].
+    /// Many clients list a mailbox this way instead of with ENVELOPE.
+    header_fields: Option<Vec<String>>,
+    /// The response section name for the header fields, e.g.
+    /// `BODY[HEADER.FIELDS (SUBJECT FROM DATE)]` (never `.PEEK`).
+    header_fields_name: String,
 }
 
 impl FetchItems {
@@ -521,6 +541,10 @@ impl FetchItems {
             body = true;
             body_name = "RFC822".to_owned();
         }
+        let (header_fields, header_fields_name) = match parse_header_fields(items) {
+            Some((fields, name)) => (Some(fields), name),
+            None => (None, String::new()),
+        };
         let uid = by_uid || upper.contains("UID");
         FetchItems {
             uid,
@@ -530,8 +554,69 @@ impl FetchItems {
             envelope,
             body,
             body_name,
+            header_fields,
+            header_fields_name,
         }
     }
+}
+
+/// Parse `BODY[HEADER.FIELDS (f1 f2 ...)]` or its `.PEEK` form out of a FETCH item
+/// list. Returns the upper-cased field names and the response section name (always
+/// without `.PEEK`, as IMAP requires).
+fn parse_header_fields(items: &str) -> Option<(Vec<String>, String)> {
+    let upper = items.to_ascii_uppercase();
+    let markers = ["BODY.PEEK[HEADER.FIELDS (", "BODY[HEADER.FIELDS ("];
+    let (start, marker) = markers
+        .iter()
+        .find_map(|marker| upper.find(marker).map(|index| (index, marker)))?;
+    let fields_start = start + marker.len();
+    let rest = items.get(fields_start..)?;
+    let close = rest.find(')')?;
+    let fields: Vec<String> = rest[..close]
+        .split_whitespace()
+        .map(|field| field.to_ascii_uppercase())
+        .collect();
+    if fields.is_empty() {
+        return None;
+    }
+    let name = format!("BODY[HEADER.FIELDS ({})]", fields.join(" "));
+    Some((fields, name))
+}
+
+/// Pull the requested header fields out of a raw MIME message, in the order they
+/// appear, folded continuation lines kept, terminated by a blank line - the body
+/// of a `BODY[HEADER.FIELDS (...)]` response.
+fn extract_header_fields(raw: &[u8], fields: &[String]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(raw);
+    let header_block = text
+        .split_once("\r\n\r\n")
+        .or_else(|| text.split_once("\n\n"))
+        .map(|(head, _)| head)
+        .unwrap_or(&text);
+    let mut out = String::new();
+    let mut lines = header_block.lines().peekable();
+    while let Some(line) = lines.next() {
+        let Some(colon) = line.find(':') else {
+            continue;
+        };
+        let name = line[..colon].trim().to_ascii_uppercase();
+        let mut field = line.to_owned();
+        while let Some(next) = lines.peek() {
+            if next.starts_with(' ') || next.starts_with('\t') {
+                field.push_str("\r\n");
+                field.push_str(next);
+                lines.next();
+            } else {
+                break;
+            }
+        }
+        if fields.iter().any(|wanted| wanted == &name) {
+            out.push_str(&field);
+            out.push_str("\r\n");
+        }
+    }
+    out.push_str("\r\n");
+    out.into_bytes()
 }
 
 /// True when the FETCH items contain a bare `RFC822` whole-body request, as
@@ -732,7 +817,8 @@ mod tests {
     use tokio::net::{TcpListener, TcpStream};
 
     use super::{
-        Address, Envelope, Folder, MailStore, Mailbox, Message, StoreError, serve_imap_connection,
+        Address, Envelope, Folder, MailStore, Mailbox, Message, StoreError, extract_header_fields,
+        parse_header_fields, serve_imap_connection,
     };
     use crate::auth::Credentials;
 
@@ -1062,5 +1148,29 @@ mod tests {
             .unwrap();
         let resp = until_tag(&mut reader, "a1").await;
         assert!(resp.last().unwrap().contains("read-only"), "{resp:?}");
+    }
+
+    #[test]
+    fn header_fields_are_parsed_and_extracted() {
+        let (fields, name) =
+            parse_header_fields("UID FLAGS BODY.PEEK[HEADER.FIELDS (Subject From Date)]").unwrap();
+        assert_eq!(fields, ["SUBJECT", "FROM", "DATE"]);
+        // The response section drops .PEEK, as IMAP requires.
+        assert_eq!(name, "BODY[HEADER.FIELDS (SUBJECT FROM DATE)]");
+
+        let raw = b"Subject: Hi there\r\n\
+                    From: a@example.com\r\n\
+                    To: b@example.com\r\n\
+                    Date: Mon, 1 Jan 2026 00:00:00 +0000\r\n\
+                    \r\n\
+                    the body";
+        let text = String::from_utf8(extract_header_fields(raw, &fields)).unwrap();
+        assert!(text.contains("Subject: Hi there\r\n"), "{text:?}");
+        assert!(text.contains("From: a@example.com\r\n"), "{text:?}");
+        assert!(text.contains("Date: Mon, 1 Jan 2026"), "{text:?}");
+        // A field the client did not ask for, and the body, are left out.
+        assert!(!text.contains("To: b@example.com"), "{text:?}");
+        assert!(!text.contains("the body"), "{text:?}");
+        assert!(text.ends_with("\r\n\r\n"), "{text:?}");
     }
 }
