@@ -316,6 +316,23 @@ impl Graph {
         Ok(json!({ "id": new_id, "destination": destination }))
     }
 
+    /// Copies a message to another folder (well-known name or folder id), leaving
+    /// the original in place. The copy gets a new id, returned as `id`.
+    pub async fn copy_mail(&self, id: &str, destination: &str) -> Result<Value> {
+        let copied = self
+            .session()
+            .request(
+                Method::Post,
+                &format!("{API}/me/messages/{}/copy", segment(id)),
+                &Self::mail_scope(READ_WRITE),
+                Some(json!({ "DestinationId": destination })),
+            )
+            .await?
+            .body;
+        let new_id = copied.get("Id").and_then(Value::as_str).unwrap_or(id);
+        Ok(json!({ "id": new_id, "destination": destination }))
+    }
+
     /// Deletes a message by id: Outlook moves it to Deleted Items, or removes it
     /// for good if it is already there. Used by the IMAP gateway's EXPUNGE.
     pub async fn delete_mail(&self, id: &str) -> Result<()> {

@@ -65,6 +65,34 @@ pub trait MailStore: Clone + Send + Sync + 'static {
             Err(StoreError::new("the gateway mailbox is read-only"))
         }
     }
+
+    /// Copy a message (UID in the selected folder) to the destination mailbox,
+    /// leaving the original. The default refuses it (read-only).
+    fn copy_message(
+        &self,
+        folder: String,
+        uid: u32,
+        destination: String,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (folder, uid, destination);
+            Err(StoreError::new("the gateway mailbox is read-only"))
+        }
+    }
+
+    /// Move a message (UID in the selected folder) to the destination mailbox. The
+    /// default refuses it (read-only).
+    fn move_message(
+        &self,
+        folder: String,
+        uid: u32,
+        destination: String,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = (folder, uid, destination);
+            Err(StoreError::new("the gateway mailbox is read-only"))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -153,7 +181,7 @@ pub struct Address {
 
 // Plain LOGIN is accepted because the server is loopback-only; no LOGINDISABLED.
 // No AUTH= mechanism is advertised, so clients use LOGIN (we do not implement SASL).
-const CAPABILITY: &str = "IMAP4rev1";
+const CAPABILITY: &str = "IMAP4rev1 MOVE";
 
 /// Longest command line accepted; bounds memory for a client that never sends a
 /// newline. Generous for a FETCH set, far below anything a real client needs.
@@ -313,6 +341,14 @@ async fn handle_command<S: MailStore>(
             handle_expunge(tag, store, session, out).await;
             true
         }
+        "COPY" => {
+            handle_copy(tag, args, false, store, session, out).await;
+            true
+        }
+        "MOVE" => {
+            handle_move(tag, args, false, store, session, out).await;
+            true
+        }
         "UID" => {
             let (sub, uid_args) = split_word(args);
             match sub.to_ascii_uppercase().as_str() {
@@ -320,6 +356,8 @@ async fn handle_command<S: MailStore>(
                 "SEARCH" => handle_search(tag, uid_args, true, session, out),
                 "STORE" => handle_store(tag, uid_args, true, session, out),
                 "EXPUNGE" => handle_expunge(tag, store, session, out).await,
+                "COPY" => handle_copy(tag, uid_args, true, store, session, out).await,
+                "MOVE" => handle_move(tag, uid_args, true, store, session, out).await,
                 other => {
                     out.push_str(&format!("{tag} BAD UID {other} not supported\r\n"));
                 }
@@ -515,6 +553,102 @@ async fn handle_expunge<S: MailStore>(
         }
         Err(error) => out.push_str(&format!("{tag} NO {error}\r\n")),
     }
+}
+
+/// The (sequence, uid) pairs a COPY/MOVE set resolves to, and the destination.
+fn copy_move_targets(
+    args: &str,
+    by_uid: bool,
+    session: &Session,
+) -> Result<(Vec<(usize, u32)>, String), String> {
+    let Some((_, mailbox)) = session.selected.as_ref() else {
+        return Err("no mailbox selected".to_owned());
+    };
+    let (set_str, dest_arg) = split_word(args);
+    let Some(set) = SequenceSet::parse(set_str) else {
+        return Err("cannot parse the message set".to_owned());
+    };
+    let Some(dest) = parse_astring(dest_arg.trim()).0 else {
+        return Err("a destination mailbox is required".to_owned());
+    };
+    let max_key = if by_uid {
+        mailbox.messages.iter().map(|m| m.uid).max().unwrap_or(0)
+    } else {
+        mailbox.messages.len() as u32
+    };
+    let targets: Vec<(usize, u32)> = mailbox
+        .messages
+        .iter()
+        .enumerate()
+        .filter(|(index, message)| {
+            let key = if by_uid { message.uid } else { (index + 1) as u32 };
+            set.contains(key, max_key)
+        })
+        .map(|(index, message)| (index + 1, message.uid))
+        .collect();
+    Ok((targets, dest))
+}
+
+async fn handle_copy<S: MailStore>(
+    tag: &str,
+    args: &str,
+    by_uid: bool,
+    store: &S,
+    session: &mut Session,
+    out: &mut Vec<u8>,
+) {
+    let (targets, dest) = match copy_move_targets(args, by_uid, session) {
+        Ok(found) => found,
+        Err(error) => {
+            out.push_str(&format!("{tag} NO {error}\r\n"));
+            return;
+        }
+    };
+    let folder = session.selected.as_ref().map(|(f, _)| f.clone()).unwrap_or_default();
+    for (_, uid) in &targets {
+        if let Err(error) = store.copy_message(folder.clone(), *uid, dest.clone()).await {
+            out.push_str(&format!("{tag} NO {error}\r\n"));
+            return;
+        }
+    }
+    out.push_str(&format!("{tag} OK COPY completed\r\n"));
+}
+
+async fn handle_move<S: MailStore>(
+    tag: &str,
+    args: &str,
+    by_uid: bool,
+    store: &S,
+    session: &mut Session,
+    out: &mut Vec<u8>,
+) {
+    let (mut targets, dest) = match copy_move_targets(args, by_uid, session) {
+        Ok(found) => found,
+        Err(error) => {
+            out.push_str(&format!("{tag} NO {error}\r\n"));
+            return;
+        }
+    };
+    let folder = session.selected.as_ref().map(|(f, _)| f.clone()).unwrap_or_default();
+    let uids: Vec<u32> = targets.iter().map(|(_, uid)| *uid).collect();
+    for uid in &uids {
+        if let Err(error) = store.move_message(folder.clone(), *uid, dest.clone()).await {
+            out.push_str(&format!("{tag} NO {error}\r\n"));
+            return;
+        }
+    }
+    // The moved messages leave the source: drop them and report EXPUNGE, high first.
+    if let Some((_, mailbox)) = session.selected.as_mut() {
+        mailbox.messages.retain(|message| !uids.contains(&message.uid));
+    }
+    for uid in &uids {
+        session.deleted.remove(uid);
+    }
+    targets.sort_by(|a, b| b.0.cmp(&a.0));
+    for (seq, _) in targets {
+        out.push_str(&format!("* {seq} EXPUNGE\r\n"));
+    }
+    out.push_str(&format!("{tag} OK MOVE completed\r\n"));
 }
 
 async fn handle_create<S: MailStore>(tag: &str, args: &str, store: &S, out: &mut Vec<u8>) {
@@ -1154,6 +1288,24 @@ mod tests {
         async fn delete_message(&self, _folder: String, _uid: u32) -> Result<(), StoreError> {
             Ok(())
         }
+
+        async fn copy_message(
+            &self,
+            _folder: String,
+            _uid: u32,
+            _destination: String,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
+
+        async fn move_message(
+            &self,
+            _folder: String,
+            _uid: u32,
+            _destination: String,
+        ) -> Result<(), StoreError> {
+            Ok(())
+        }
     }
 
     async fn start() -> SocketAddr {
@@ -1436,6 +1588,23 @@ mod tests {
             "{expunge:?}"
         );
         assert!(expunge.last().unwrap().starts_with("a3 OK EXPUNGE"), "{expunge:?}");
+    }
+
+    #[tokio::test]
+    async fn uid_move_reports_expunge() {
+        let addr = start().await;
+        let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(read_half);
+        login(&mut reader, &mut write).await;
+        write.write_all(b"a1 SELECT INBOX\r\n").await.unwrap();
+        until_tag(&mut reader, "a1").await;
+        write
+            .write_all(b"a2 UID MOVE 101 \"Archive\"\r\n")
+            .await
+            .unwrap();
+        let resp = until_tag(&mut reader, "a2").await;
+        assert!(resp.iter().any(|l| l.trim_end() == "* 1 EXPUNGE"), "{resp:?}");
+        assert!(resp.last().unwrap().starts_with("a2 OK MOVE"), "{resp:?}");
     }
 
     #[tokio::test]

@@ -133,6 +133,24 @@ impl AppSource {
             .map_err(|error| SourceError::Failed(error.to_string()))
     }
 
+    /// Move a message to another folder (id or well-known name), for IMAP MOVE.
+    pub async fn move_message(&self, id: &str, destination: &str) -> Result<(), SourceError> {
+        self.mail_graph()?
+            .move_mail(id, destination)
+            .await
+            .map(|_| ())
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// Copy a message to another folder (id or well-known name), for IMAP COPY.
+    pub async fn copy_message(&self, id: &str, destination: &str) -> Result<(), SourceError> {
+        self.mail_graph()?
+            .copy_mail(id, destination)
+            .await
+            .map(|_| ())
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
     /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
     fn calendar_api(&self) -> Result<Calendar, SourceError> {
         let session = self.engine()?.remote().session();

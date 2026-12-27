@@ -338,6 +338,27 @@ impl GatewayStore {
         self.folders.lock().unwrap().get(name).cloned()
     }
 
+    /// Resolve a message's Graph id (from the selected folder's index) and a
+    /// destination folder's id, for COPY/MOVE.
+    async fn resolve_move(
+        &self,
+        uid: u32,
+        destination: &str,
+    ) -> Result<(String, String), mailgw::StoreError> {
+        let id = {
+            let index = self.index.lock().unwrap();
+            index.get(&uid).cloned()
+        };
+        let Some(id) = id else {
+            return Err(mailgw::StoreError::new("unknown message"));
+        };
+        let dest_id = self
+            .folder_id(destination)
+            .await
+            .unwrap_or_else(|| destination.to_owned());
+        Ok((id, dest_id))
+    }
+
     /// List a folder's messages (ascending UID) with their message ids. Used by
     /// both `open` (which also records the index) and `status` (counts only).
     async fn list_messages(
@@ -484,6 +505,32 @@ impl mailgw::MailStore for GatewayStore {
         };
         self.source
             .delete_mail(&id)
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))
+    }
+
+    async fn copy_message(
+        &self,
+        _folder: String,
+        uid: u32,
+        destination: String,
+    ) -> Result<(), mailgw::StoreError> {
+        let (id, dest_id) = self.resolve_move(uid, &destination).await?;
+        self.source
+            .copy_message(&id, &dest_id)
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))
+    }
+
+    async fn move_message(
+        &self,
+        _folder: String,
+        uid: u32,
+        destination: String,
+    ) -> Result<(), mailgw::StoreError> {
+        let (id, dest_id) = self.resolve_move(uid, &destination).await?;
+        self.source
+            .move_message(&id, &dest_id)
             .await
             .map_err(|error| mailgw::StoreError::new(error.to_string()))
     }
