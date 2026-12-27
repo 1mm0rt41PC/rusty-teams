@@ -184,6 +184,10 @@ impl mailgw::MailSender for GatewaySender {
 pub struct GatewayStore {
     source: Arc<AppSource>,
     index: Arc<Mutex<HashMap<u32, String>>>,
+    /// IMAP folder name -> Graph folder id (well-known name for INBOX). Shared
+    /// across connections: it is the same mailbox, and a folder created on one
+    /// connection is then selectable on another.
+    folders: Arc<Mutex<HashMap<String, String>>>,
 }
 
 impl GatewayStore {
@@ -191,7 +195,51 @@ impl GatewayStore {
         GatewayStore {
             source,
             index: Arc::new(Mutex::new(HashMap::new())),
+            folders: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Fetch the mailbox folders, refresh the name->id map, and return them as
+    /// IMAP folders. INBOX is always present and listed as "INBOX".
+    async fn load_folders(&self) -> Result<Vec<mailgw::Folder>, mailgw::StoreError> {
+        let listing = self
+            .source
+            .folder_list()
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))?;
+        let rows = listing
+            .get("folders")
+            .and_then(|value| value.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let mut folders = vec![mailgw::Folder {
+            name: "INBOX".to_owned(),
+        }];
+        let mut map = self.folders.lock().unwrap();
+        map.insert("INBOX".to_owned(), "inbox".to_owned());
+        for row in &rows {
+            let name = row.get("name").and_then(|value| value.as_str()).unwrap_or_default();
+            let id = row.get("id").and_then(|value| value.as_str()).unwrap_or_default();
+            // Skip the inbox itself (listed as INBOX) and any unusable entry.
+            if name.is_empty() || id.is_empty() || name.eq_ignore_ascii_case("inbox") {
+                continue;
+            }
+            map.insert(name.to_owned(), id.to_owned());
+            folders.push(mailgw::Folder {
+                name: name.to_owned(),
+            });
+        }
+        Ok(folders)
+    }
+
+    /// Resolve an IMAP folder name to a Graph folder id (or well-known name),
+    /// refreshing the folder map once if it is not known yet.
+    async fn folder_id(&self, name: &str) -> Option<String> {
+        if let Some(id) = self.folders.lock().unwrap().get(name).cloned() {
+            return Some(id);
+        }
+        let _ = self.load_folders().await;
+        self.folders.lock().unwrap().get(name).cloned()
     }
 }
 
@@ -200,32 +248,35 @@ impl Clone for GatewayStore {
         // The gateway clones the store once per connection. Each clone gets its
         // own UID->id index so concurrent clients (mail apps open several IMAP
         // connections) never resolve a body against another connection's snapshot.
+        // The folder map is shared: it describes the one mailbox.
         GatewayStore {
             source: self.source.clone(),
             index: Arc::new(Mutex::new(HashMap::new())),
+            folders: self.folders.clone(),
         }
     }
 }
 
 impl mailgw::MailStore for GatewayStore {
     async fn folders(&self) -> Result<Vec<mailgw::Folder>, mailgw::StoreError> {
-        Ok(vec![mailgw::Folder {
-            name: "INBOX".to_owned(),
-        }])
+        self.load_folders().await
     }
 
     async fn open(&self, folder: String) -> Result<mailgw::Mailbox, mailgw::StoreError> {
-        if !folder.eq_ignore_ascii_case("INBOX") {
-            return Ok(mailgw::Mailbox {
-                uid_validity: 1,
-                messages: Vec::new(),
-            });
+        // INBOX is served directly; any other folder is resolved to its id first.
+        let listing = if folder.eq_ignore_ascii_case("INBOX") {
+            self.source.list_inbox().await
+        } else {
+            let Some(id) = self.folder_id(&folder).await else {
+                // Unknown folder: an empty, valid mailbox rather than an error.
+                return Ok(mailgw::Mailbox {
+                    uid_validity: 1,
+                    messages: Vec::new(),
+                });
+            };
+            self.source.list_folder(&id, 50).await
         }
-        let listing = self
-            .source
-            .list_inbox()
-            .await
-            .map_err(|error| mailgw::StoreError::new(error.to_string()))?;
+        .map_err(|error| mailgw::StoreError::new(error.to_string()))?;
         let rows = listing
             .get("messages")
             .and_then(|value| value.as_array())
@@ -283,6 +334,25 @@ impl mailgw::MailStore for GatewayStore {
             .mail_mime(&id)
             .await
             .map_err(|error| mailgw::StoreError::new(error.to_string()))
+    }
+
+    async fn create_folder(&self, name: String) -> Result<(), mailgw::StoreError> {
+        let created = self
+            .source
+            .create_folder(&name)
+            .await
+            .map_err(|error| mailgw::StoreError::new(error.to_string()))?;
+        // Remember the new folder so a SELECT right after CREATE resolves it.
+        if let (Some(id), Some(display)) = (
+            created.get("id").and_then(|value| value.as_str()),
+            created.get("name").and_then(|value| value.as_str()),
+        ) {
+            self.folders
+                .lock()
+                .unwrap()
+                .insert(display.to_owned(), id.to_owned());
+        }
+        Ok(())
     }
 }
 

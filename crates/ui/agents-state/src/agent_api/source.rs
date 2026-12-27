@@ -90,6 +90,31 @@ impl AppSource {
             .map_err(|error| SourceError::Failed(error.to_string()))
     }
 
+    /// The top-level mail folders, for the IMAP gateway's folder list.
+    pub async fn folder_list(&self) -> Result<serde_json::Value, SourceError> {
+        self.mail_graph()?
+            .mail_folders()
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// List one folder's newest messages, for the IMAP gateway (folder is a
+    /// well-known name or a folder id).
+    pub async fn list_folder(&self, folder: &str, top: u32) -> Result<serde_json::Value, SourceError> {
+        self.mail_graph()?
+            .list_mail(folder, top)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
+    /// Create a top-level mail folder, for the IMAP gateway's CREATE.
+    pub async fn create_folder(&self, name: &str) -> Result<serde_json::Value, SourceError> {
+        self.mail_graph()?
+            .create_mail_folder(name)
+            .await
+            .map_err(|error| SourceError::Failed(error.to_string()))
+    }
+
     /// The Outlook calendar of the open org. A guest has no mailbox there, so a guest org has none.
     fn calendar_api(&self) -> Result<Calendar, SourceError> {
         let session = self.engine()?.remote().session();

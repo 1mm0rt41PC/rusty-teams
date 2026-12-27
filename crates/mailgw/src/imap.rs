@@ -1,11 +1,11 @@
-//! A minimal, read-only IMAP server for the local mail gateway.
+//! A minimal, mostly read-only IMAP server for the local mail gateway.
 //!
 //! It speaks enough of IMAP4rev1 for a normal mail client to browse and read
 //! the signed-in mailbox over loopback: `CAPABILITY`, `LOGIN`, `LIST`/`LSUB`,
-//! `SELECT`/`EXAMINE`, `SEARCH`, `FETCH`/`UID FETCH`, `NOOP`, `CLOSE`,
-//! `LOGOUT`. Everything that would change the mailbox (`APPEND`, `STORE`,
-//! `EXPUNGE`, `CREATE`, ...) is refused — the mailbox is exposed read-only, and
-//! the account token stays inside the app.
+//! `SELECT`/`EXAMINE`, `SEARCH`, `FETCH`/`UID FETCH`, `CREATE`, `NOOP`, `CLOSE`,
+//! `LOGOUT`. `CREATE` makes a mail folder; everything else that would change the
+//! mailbox or messages (`APPEND`, `STORE`, `EXPUNGE`, `DELETE`, `COPY`, ...) is
+//! refused. Messages are read-only, and the account token stays inside the app.
 //!
 //! The mailbox data comes from a [`MailStore`], implemented by the app against
 //! the Outlook token. Command arguments are parsed line-based (quoted strings
@@ -33,6 +33,18 @@ pub trait MailStore: Clone + Send + Sync + 'static {
         folder: String,
         uid: u32,
     ) -> impl Future<Output = Result<Vec<u8>, StoreError>> + Send;
+
+    /// Create a folder. The default refuses it (read-only); a store that supports
+    /// it overrides this.
+    fn create_folder(
+        &self,
+        name: String,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        async move {
+            let _ = name;
+            Err(StoreError::new("the gateway mailbox is read-only"))
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -251,9 +263,13 @@ async fn handle_command<S: MailStore>(
             }
             true
         }
-        // Anything that would modify the mailbox, or that we don't implement.
-        "APPEND" | "STORE" | "EXPUNGE" | "CREATE" | "DELETE" | "RENAME" | "SUBSCRIBE"
-        | "UNSUBSCRIBE" | "COPY" => {
+        "CREATE" => {
+            handle_create(tag, args, store, out).await;
+            true
+        }
+        // Anything else that would modify the mailbox, or that we don't implement.
+        "APPEND" | "STORE" | "EXPUNGE" | "DELETE" | "RENAME" | "SUBSCRIBE" | "UNSUBSCRIBE"
+        | "COPY" => {
             out.push_str(&format!("{tag} NO the gateway mailbox is read-only\r\n"));
             true
         }
@@ -281,6 +297,17 @@ fn handle_login(
         _ => {
             out.push_str(&format!("{tag} NO LOGIN failed\r\n"));
         }
+    }
+}
+
+async fn handle_create<S: MailStore>(tag: &str, args: &str, store: &S, out: &mut Vec<u8>) {
+    let Some(name) = parse_astring(args.trim()).0 else {
+        out.push_str(&format!("{tag} BAD CREATE needs a mailbox name\r\n"));
+        return;
+    };
+    match store.create_folder(name).await {
+        Ok(()) => out.push_str(&format!("{tag} OK CREATE completed\r\n")),
+        Err(error) => out.push_str(&format!("{tag} NO {error}\r\n")),
     }
 }
 
@@ -887,6 +914,10 @@ mod tests {
             bytes.extend_from_slice(b"\r\n");
             Ok(bytes)
         }
+
+        async fn create_folder(&self, _name: String) -> Result<(), StoreError> {
+            Ok(())
+        }
     }
 
     async fn start() -> SocketAddr {
@@ -1148,6 +1179,20 @@ mod tests {
             .unwrap();
         let resp = until_tag(&mut reader, "a1").await;
         assert!(resp.last().unwrap().contains("read-only"), "{resp:?}");
+    }
+
+    #[tokio::test]
+    async fn create_makes_a_folder() {
+        let addr = start().await;
+        let (read_half, mut write) = TcpStream::connect(addr).await.unwrap().into_split();
+        let mut reader = BufReader::new(read_half);
+        login(&mut reader, &mut write).await;
+        write.write_all(b"a1 CREATE \"Projects\"\r\n").await.unwrap();
+        let resp = until_tag(&mut reader, "a1").await;
+        assert!(
+            resp.last().unwrap().starts_with("a1 OK CREATE"),
+            "{resp:?}"
+        );
     }
 
     #[test]
